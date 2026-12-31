@@ -7,11 +7,13 @@ export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access"
 export type ApprovalPolicy = "on-request" | "never" | "untrusted";
 export type ApprovalsReviewer = "auto_review" | "user";
 export type ServiceTier = "default" | "priority";
+export type OutputVerbosity = "low" | "medium" | "high";
 export type QuotaGuardMode = "warn" | "block";
 
 export interface CodexControlConfig {
   model: string;
   effort: string;
+  verbosity: OutputVerbosity;
   serviceTier: ServiceTier;
   sandbox: SandboxMode;
   approvalPolicy: ApprovalPolicy;
@@ -41,6 +43,7 @@ export function defaultConfig(): CodexControlConfig {
   return {
     model: "",
     effort: "",
+    verbosity: "medium",
     serviceTier: "default",
     sandbox: "workspace-write",
     approvalPolicy: "on-request",
@@ -110,6 +113,8 @@ function normalizeConfig(raw: (Partial<CodexControlConfig> & { autoStopMinRemain
       : base.approvalsReviewer;
 
   const serviceTier: ServiceTier = raw.serviceTier === "priority" ? "priority" : "default";
+  const verbosity: OutputVerbosity =
+    raw.verbosity === "low" || raw.verbosity === "high" ? raw.verbosity : "medium";
   const quotaGuardMode: QuotaGuardMode = raw.quotaGuardMode === "block" ? "block" : "warn";
 
   // 兼容旧版单一阈值字段迁移
@@ -132,6 +137,7 @@ function normalizeConfig(raw: (Partial<CodexControlConfig> & { autoStopMinRemain
   return {
     model: typeof raw.model === "string" ? raw.model.trim() : base.model,
     effort: typeof raw.effort === "string" ? raw.effort.trim() : base.effort,
+    verbosity,
     serviceTier,
     sandbox,
     approvalPolicy,

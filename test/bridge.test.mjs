@@ -125,6 +125,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.ok(html.includes("<script>") && !html.includes("<!--__INLINE_SCRIPT__-->"), "UI script not inlined");
     assert.ok(html.includes("<title>hip-agy-codex</title>"));
     assert.ok(html.includes('data-tab="general"') && html.includes('data-tab="safety"') && html.includes('data-tab="prompt"') && html.includes('data-tab="system"'));
+    assert.ok(html.includes('data-verbosity="low"') && html.includes('data-verbosity="medium"') && html.includes('data-verbosity="high"'));
     assert.ok(html.includes('data-pct="5"') && html.includes('data-pct="10"') && html.includes('data-pct="20"'));
     assert.ok(!html.includes('data-pct="15"'), "Legacy 15% preset should be removed");
     assert.ok(html.includes("autoUpdateEnabled") && html.includes("btnCheckUpdate") && html.includes("btnApplyUpdate"));
@@ -137,6 +138,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     });
     const initCfg = JSON.parse(initCfgRes.content[0].text);
     assert.equal(initCfg.config.guardrailsEnabled, false);
+    assert.equal(initCfg.config.verbosity, "medium");
     assert.equal(initCfg.config.quota5hMinRemainingPercent, 10);
     assert.equal(initCfg.config.quotaWeeklyMinRemainingPercent, 10);
     assert.equal(initCfg.config.autoUpdate, false);
@@ -152,6 +154,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
         config: {
           model: "gpt-6.3-astra",
           effort: "high",
+          verbosity: "low",
           autoUpdate: true,
           quotaGuardEnabled: true,
           quota5hMinRemainingPercent: 5,
@@ -163,6 +166,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     const agentSet = JSON.parse(agentSetRes.content[0].text);
     assert.equal(agentSet.ok, true);
     assert.equal(agentSet.config.model, "gpt-6.3-astra");
+    assert.equal(agentSet.config.verbosity, "low");
     assert.equal(agentSet.config.autoUpdate, true);
     assert.equal(agentSet.config.quota5hMinRemainingPercent, 5);
     assert.equal(agentSet.config.quotaWeeklyMinRemainingPercent, 20);
@@ -675,5 +679,27 @@ test("bridge service regression checks", async (t) => {
       await svc.control({ action: "wait", threadId: "t", waitSeconds });
     }
     assert.deepEqual(waits, [0, 0, 0.5, 150]);
+  });
+
+  await t.test("verbosity defaults to medium and forwards config.model_verbosity on start/resume/fork/review", async () => {
+    const svc = bridge({ verbosity: "low" });
+    const calls = [];
+    svc.rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "thread/start" || method === "thread/fork") return { thread: { id: "t1", cwd: rootDir } };
+      if (method === "thread/resume") return { thread: { id: "t1", cwd: rootDir } };
+      return { turn: { id: "turn1" } };
+    };
+    await svc.chat({ prompt: "hi", waitSeconds: 0 });
+    await svc.chat({ prompt: "fork", forkFrom: "t1", verbosity: "high", waitSeconds: 0 });
+    svc.state.get("t1").loaded = false;
+    await svc.chat({ prompt: "resume", threadId: "t1", waitSeconds: 0 });
+    await svc.review({ target: "uncommitted", effort: "medium", waitSeconds: 0 });
+
+    assert.equal(calls.find(([m]) => m === "thread/start")[1].config.model_verbosity, "low");
+    assert.equal(calls.find(([m]) => m === "thread/fork")[1].config.model_verbosity, "high");
+    assert.equal(calls.find(([m]) => m === "thread/resume")[1].config.model_verbosity, "low");
+    const reviewStart = calls.filter(([m]) => m === "thread/start")[1][1];
+    assert.deepEqual(reviewStart.config, { model_verbosity: "low", model_reasoning_effort: "medium" });
   });
 });

@@ -57,6 +57,7 @@ interface QuotaSnapshot {
 interface CodexControlConfig {
   model: string;
   effort: string;
+  verbosity: "low" | "medium" | "high";
   serviceTier: "default" | "priority";
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
   approvalPolicy: "on-request" | "never" | "untrusted";
@@ -303,6 +304,7 @@ const btnResetGuardrails = $<HTMLButtonElement>("btnResetGuardrails");
 
 const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab-btn"));
 const tabPanels = Array.from(document.querySelectorAll<HTMLDivElement>(".tab-panel"));
+const verbosityButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-verbosity]"));
 const tierButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-tier]"));
 const reviewerButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-reviewer]"));
 const qmodeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-qmode]"));
@@ -316,6 +318,7 @@ let currentModels: CompactModelInfo[] = [];
 let currentConfig: CodexControlConfig | null = null;
 let liveCodexCfg: CodexLiveConfig | null = null;
 let lastQuota: QuotaSnapshot | null = null;
+let activeVerbosity: "low" | "medium" | "high" = "medium";
 let activeTier: "default" | "priority" = "default";
 let activeReviewer: "auto_review" | "user" = "auto_review";
 let activeQuotaMode: "warn" | "block" = "warn";
@@ -334,6 +337,7 @@ function collectFormPayload() {
   return {
     model: ddModel.getValue().trim(),
     effort: ddEffort.getValue().trim(),
+    verbosity: activeVerbosity,
     serviceTier: activeTier,
     approvalsReviewer: activeReviewer,
     approvalPolicy: ddPolicy.getValue() as CodexControlConfig["approvalPolicy"],
@@ -355,6 +359,7 @@ function isFormDirty(): boolean {
   return (
     f.model !== (currentConfig.model || "") ||
     f.effort !== (currentConfig.effort || "") ||
+    f.verbosity !== (currentConfig.verbosity === "low" || currentConfig.verbosity === "high" ? currentConfig.verbosity : "medium") ||
     f.serviceTier !== (currentConfig.serviceTier === "priority" ? "priority" : "default") ||
     f.approvalsReviewer !== (currentConfig.approvalsReviewer === "user" ? "user" : "auto_review") ||
     f.approvalPolicy !== (currentConfig.approvalPolicy || "on-request") ||
@@ -468,8 +473,9 @@ function getEffectiveModelInfo(): CompactModelInfo | undefined {
 function updateEffectiveSummary() {
   const effModel = ddModel.getValue() || liveCodexCfg?.model || getEffectiveModelInfo()?.id || "未指定";
   const effEffort = ddEffort.getValue() || liveCodexCfg?.effort || getEffectiveModelInfo()?.defaultEffort || "默认";
-  const tierLabel = activeTier === "priority" ? "2x 极速" : "标准";
-  elEffectiveModelMeta.textContent = `当前生效：${effModel} · ${effEffort} · ${tierLabel}`;
+  const verbLabel = activeVerbosity === "low" ? "精简" : activeVerbosity === "high" ? "详尽" : "标准";
+  const tierSuffix = activeTier === "priority" ? " · 2x" : "";
+  elEffectiveModelMeta.textContent = `当前生效：${effModel} · ${effEffort} · ${verbLabel}${tierSuffix}`;
 }
 
 function readNum(input: HTMLInputElement): number {
@@ -709,7 +715,7 @@ function renderState(state: PanelState) {
   liveCodexCfg = state.codexLiveConfig ?? null;
   lastQuota = state.account?.quota ?? null;
 
-  const pluginVer = state.pluginVersion || "0.1.1";
+  const pluginVer = state.pluginVersion || "0.1.2";
   elPluginVer.textContent = pluginVer;
   if (!btnApplyUpdate.dataset.version) {
     elUpdateStatusText.textContent = `v${pluginVer}`;
@@ -776,6 +782,10 @@ function renderState(state: PanelState) {
 
   rebuildEffortOptions(state.config.model, state.config.effort);
 
+  activeVerbosity =
+    state.config.verbosity === "low" || state.config.verbosity === "high" ? state.config.verbosity : "medium";
+  setSegmented(verbosityButtons, "verbosity", activeVerbosity);
+
   activeTier = state.config.serviceTier === "priority" ? "priority" : "default";
   setSegmented(tierButtons, "tier", activeTier);
 
@@ -814,7 +824,7 @@ function renderState(state: PanelState) {
   }
 }
 
-const app = new App({ name: "hip-agy-codex", version: "0.1.1" }, {});
+const app = new App({ name: "hip-agy-codex", version: "0.1.2" }, {});
 
 function inferThemeFromColor(colorStr?: string): "dark" | "light" | null {
   if (!colorStr) return null;
@@ -954,6 +964,14 @@ elQuotaWeeklyInput.addEventListener("input", () => {
   syncDirtyState();
 });
 
+for (const btn of verbosityButtons) {
+  btn.addEventListener("click", () => {
+    const v = btn.dataset.verbosity;
+    activeVerbosity = v === "low" || v === "high" ? v : "medium";
+    setSegmented(verbosityButtons, "verbosity", activeVerbosity);
+    syncDirtyState();
+  });
+}
 for (const btn of tierButtons) {
   btn.addEventListener("click", () => {
     activeTier = btn.dataset.tier === "priority" ? "priority" : "default";

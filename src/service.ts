@@ -9,6 +9,7 @@ import {
   type ApprovalPolicy,
   type ApprovalsReviewer,
   type CodexControlConfig,
+  type OutputVerbosity,
   type SandboxMode,
   type ServiceTier,
 } from "./config.js";
@@ -37,6 +38,7 @@ export interface CompactModelInfo {
 export interface CodexLiveConfig {
   model: string | null;
   effort: string | null;
+  verbosity: string | null;
   serviceTier: string | null;
   approvalPolicy: string | null;
   approvalsReviewer: string | null;
@@ -516,6 +518,7 @@ export class CodexBridgeService {
     forkFrom?: string;
     model?: string;
     effort?: string;
+    verbosity?: OutputVerbosity;
     serviceTier?: ServiceTier;
     sandbox?: SandboxMode;
     approvalPolicy?: ApprovalPolicy;
@@ -532,6 +535,7 @@ export class CodexBridgeService {
     const explicitCwd = opts.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : undefined;
     const effectiveModel = (opts.model ?? cfg.model).trim() || undefined;
     const effectiveEffort = (opts.effort ?? cfg.effort).trim() || undefined;
+    const effectiveVerbosity: OutputVerbosity = opts.verbosity ?? cfg.verbosity;
     const effectiveTier: ServiceTier = opts.serviceTier ?? cfg.serviceTier;
     const effectiveSandbox: SandboxMode = opts.sandbox ?? cfg.sandbox;
     const effectiveApprovalPolicy: ApprovalPolicy = opts.approvalPolicy ?? cfg.approvalPolicy;
@@ -553,6 +557,7 @@ export class CodexBridgeService {
         threadId: forkSourceId,
         ...(explicitCwd ? { cwd: explicitCwd } : {}),
         ...(effectiveModel ? { model: effectiveModel } : {}),
+        config: { model_verbosity: effectiveVerbosity },
         sandbox: effectiveSandbox,
         approvalPolicy: effectiveApprovalPolicy,
         approvalsReviewer: effectiveReviewer,
@@ -586,6 +591,7 @@ export class CodexBridgeService {
           threadId: activeThreadId,
           ...(explicitCwd ? { cwd: explicitCwd } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
+          config: { model_verbosity: effectiveVerbosity },
           sandbox: effectiveSandbox,
           approvalPolicy: effectiveApprovalPolicy,
           approvalsReviewer: effectiveReviewer,
@@ -641,6 +647,7 @@ export class CodexBridgeService {
       const startRes = await this.rpc<Record<string, unknown>>("thread/start", {
         cwd: effectiveCwd,
         ...(effectiveModel ? { model: effectiveModel } : {}),
+        config: { model_verbosity: effectiveVerbosity },
         sandbox: effectiveSandbox,
         approvalPolicy: effectiveApprovalPolicy,
         approvalsReviewer: effectiveReviewer,
@@ -703,6 +710,7 @@ export class CodexBridgeService {
     instructions?: string;
     model?: string;
     effort?: string;
+    verbosity?: OutputVerbosity;
     ignoreQuotaGuard?: boolean;
     waitSeconds?: number;
   }): Promise<Record<string, unknown>> {
@@ -735,6 +743,11 @@ export class CodexBridgeService {
     const explicitEffort = opts.effort?.trim() || undefined;
     const effectiveModel = (explicitModel ?? cfg.model).trim() || undefined;
     const effectiveEffort = (explicitEffort ?? cfg.effort).trim() || undefined;
+    const effectiveVerbosity: OutputVerbosity = opts.verbosity ?? cfg.verbosity;
+    const reviewConfig: Record<string, unknown> = {
+      model_verbosity: effectiveVerbosity,
+      ...(effectiveEffort ? { model_reasoning_effort: effectiveEffort } : {}),
+    };
     const waitSeconds = clampWaitSeconds(opts.waitSeconds, cfg.defaultWaitSeconds);
     const devInstr = buildEffectiveDeveloperInstructions(cfg);
 
@@ -744,7 +757,7 @@ export class CodexBridgeService {
       const startRes = await this.rpc<Record<string, unknown>>("thread/start", {
         cwd: effectiveCwd,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        ...(effectiveEffort ? { config: { model_reasoning_effort: effectiveEffort } } : {}),
+        config: reviewConfig,
         sandbox: "read-only",
         approvalPolicy: "never",
         approvalsReviewer: cfg.approvalsReviewer,
@@ -775,7 +788,7 @@ export class CodexBridgeService {
           threadId: activeThreadId,
           ...(explicitCwd ? { cwd: explicitCwd } : {}),
           ...(explicitModel ? { model: explicitModel } : {}),
-          ...(explicitEffort ? { config: { model_reasoning_effort: explicitEffort } } : {}),
+          config: reviewConfig,
           sandbox: "read-only",
           excludeTurns: true,
         });
@@ -982,6 +995,7 @@ export class CodexBridgeService {
     return {
       model: asStr(c.model) || null,
       effort: asStr(c.model_reasoning_effort) || null,
+      verbosity: asStr(c.model_verbosity) || null,
       serviceTier: asStr(c.service_tier) || null,
       approvalPolicy: typeof c.approval_policy === "string" ? c.approval_policy : null,
       approvalsReviewer: asStr(c.approvals_reviewer) || null,

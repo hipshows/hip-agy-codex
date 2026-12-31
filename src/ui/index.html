@@ -580,6 +580,7 @@
       border: 1px solid var(--ui);
       height: 34px;
     }
+    .seg.seg-3 { grid-template-columns: 1fr 1fr 1fr; }
     .seg button {
       border: none;
       background: transparent;
@@ -902,7 +903,7 @@
     <header class="header">
       <div class="brand-inline">
         <h1 class="title">hip-agy-codex</h1>
-        <span id="pluginVer" class="ver-tag">0.1.1</span>
+        <span id="pluginVer" class="ver-tag">0.1.2</span>
       </div>
       <div class="header-right">
         <span class="status-inline">
@@ -967,6 +968,20 @@
 
           <div id="persistentWarn" class="notice">
             persistent 最长可持续运行 24 小时，日常开发请选 low / medium / high。
+          </div>
+
+          <div class="row">
+            <div class="row-label">
+              <div class="name">回复长度</div>
+              <div class="desc">控制 Codex 回复长度</div>
+            </div>
+            <div class="row-ctrl">
+              <div class="seg seg-3 ctrl-w" role="group" aria-label="回复长度">
+                <button type="button" data-verbosity="low">精简</button>
+                <button type="button" data-verbosity="medium">标准</button>
+                <button type="button" data-verbosity="high">详尽</button>
+              </div>
+            </div>
           </div>
 
           <div class="row">
@@ -1139,7 +1154,7 @@
           <div class="row">
             <div class="row-label">
               <div class="name">当前版本</div>
-              <div id="updateStatusText" class="desc update-status">插件版本 v0.1.1</div>
+              <div id="updateStatusText" class="desc update-status">插件版本 v0.1.2</div>
             </div>
             <div class="row-ctrl">
               <button id="btnCheckUpdate" class="btn link" type="button">检查更新</button>

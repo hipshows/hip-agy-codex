@@ -143,6 +143,7 @@ server.registerTool(
       forkFrom: z.string().optional(),
       model: z.string().optional(),
       effort: z.string().optional(),
+      verbosity: z.enum(["low", "medium", "high"]).optional(),
       serviceTier: z.enum(["default", "priority"]).optional(),
       sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
       approvalPolicy: z.enum(["on-request", "never", "untrusted"]).optional(),
@@ -186,6 +187,7 @@ server.registerTool(
       instructions: z.string().optional(),
       model: z.string().optional(),
       effort: z.string().optional(),
+      verbosity: z.enum(["low", "medium", "high"]).optional(),
       ignoreQuotaGuard: z.boolean().optional(),
       waitSeconds: z.number().min(0).max(150).optional(),
     },
@@ -205,6 +207,7 @@ server.registerTool(
 const configPatchSchema = z.object({
   model: z.string().optional(),
   effort: z.string().optional(),
+  verbosity: z.enum(["low", "medium", "high"]).optional(),
   serviceTier: z.enum(["default", "priority"]).optional(),
   sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
   approvalPolicy: z.enum(["on-request", "never", "untrusted"]).optional(),
@@ -360,6 +363,7 @@ server.registerTool(
     inputSchema: {
       model: z.string().optional(),
       effort: z.string().optional(),
+      verbosity: z.enum(["low", "medium", "high"]).optional(),
       serviceTier: z.enum(["default", "priority"]).optional(),
       sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
       approvalPolicy: z.enum(["on-request", "never", "untrusted"]).optional(),

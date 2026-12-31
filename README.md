@@ -23,11 +23,11 @@
     <td><img src="assets/preview-dark.png" alt="常规面板（深色）" /></td>
     <td><img src="assets/preview-light.png" alt="权限与保护（浅色）" /></td>
   </tr>
+  <tr>
+    <td><img src="assets/preview-prompt.png" alt="提示词与会话控制（浅色）" /></td>
+    <td><img src="assets/preview-system.png" alt="环境检测与更新（深色）" /></td>
+  </tr>
 </table>
-
-<p align="center">
-  <img src="assets/preview-system.png" alt="环境检测与更新" width="52%" />
-</p>
 
 ## 前置环境
 
@@ -89,7 +89,7 @@ irm https://raw.githubusercontent.com/hipshows/hip-agy-codex/main/scripts/instal
 
 在 Antigravity 侧边栏打开 **hip-agy-codex**（4 个分类，自动适配深浅色）：
 
-- **常规**：5h / 周额度条与重置倒计时、账号邮箱默认隐藏（眼睛切换）、默认跟随本机 `config.toml` 的模型/思考深度/速度。
+- **常规**：5h / 周额度条与重置倒计时、账号邮箱默认隐藏（眼睛切换）、默认跟随本机 `config.toml` 的模型/思考深度，以及回复长度与响应速度。
 - **权限与保护**：自动审批 / 手动审批、沙盒模式、低额度提醒（快捷档 `5% / 10% / 20%`，默认关闭，绝不半路硬断任务）。
 - **提示词**：可编辑的 Codex 追加提示词（默认关闭以保持原版行为，内置 5 条防过度防御/防过拟合规则可一键开启，保存后同线程下一轮通过 `thread/inject_items` 热生效）与长任务回报间隔。
 - **环境与更新**：4 项本机环境检测、版本检查、SHA-256 校验一键更新与可选静默自动更新（默认关闭）。
