@@ -1,0 +1,36 @@
+{
+  "name": "hip-agy-codex",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "hip-agy-codex: Native Antigravity plugin bridging codex app-server via MCP with hot-reload visual settings and auto-update",
+  "homepage": "https://github.com/hipshows/hip-agy-codex",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hipshows/hip-agy-codex.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "install-local": "node scripts/install-local.mjs",
+    "reload-mcp": "node scripts/reload-mcp.mjs",
+    "pack-release": "node scripts/pack-release.mjs",
+    "update": "node scripts/update.mjs",
+    "bump": "node scripts/bump-version.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

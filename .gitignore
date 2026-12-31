@@ -1,0 +1,23 @@
+# Local agent instructions (excluded from open-source repo)
+AGENTS.md
+
+# Dependencies & build outputs
+node_modules/
+dist/
+release/
+coverage/
+
+# Logs & env
+*.log
+npm-debug.log*
+.env
+.env.*
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.tmp

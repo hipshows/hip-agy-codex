@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck, build & test
+        run: |
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: Resolve version & pack release assets
+        id: meta
+        shell: bash
+        run: |
+          PLUGIN_VER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugin.json","utf8")).version)')
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            node scripts/pack-release.mjs --expect-tag="${TAG_NAME}"
+          else
+            TAG_NAME="v${PLUGIN_VER}"
+            node scripts/pack-release.mjs
+          fi
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${PLUGIN_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "hip-agy-codex ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            release/hip-agy-codex.bundle.json.gz
+            release/hip-agy-codex.zip
+            release/release-manifest.json
+            release/SHA256SUMS.txt

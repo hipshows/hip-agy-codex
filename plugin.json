@@ -1,0 +1,13 @@
+{
+  "name": "hip-agy-codex",
+  "displayName": "hip-agy-codex",
+  "version": "0.1.0",
+  "description": "Native OpenAI Codex app-server MCP bridge for Antigravity with hot-reload visual settings, quota guard, and cross-session thread control.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "hipshows",
+    "url": "https://github.com/hipshows"
+  },
+  "homepage": "https://github.com/hipshows/hip-agy-codex",
+  "repository": "https://github.com/hipshows/hip-agy-codex"
+}

@@ -1,0 +1,1178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>hip-agy-codex</title>
+  <style>
+    /* Flexoki 亮色语义变量 (Paper #FFFCF0 + Copper Orange #BC5215) */
+    :root {
+      color-scheme: light;
+      --bg: #FFFCF0;
+      --bg-2: #F2F0E5;
+      --ui: #E6E4D9;
+      --ui-2: #DAD8CE;
+      --ui-3: #CECDC3;
+      --tx: #100F0F;
+      --tx-2: #575653;
+      --tx-3: #6F6E69;
+
+      --accent: #BC5215;
+      --accent-hover: #9D4310;
+      --accent-bg: #FFE7CE;
+      --accent-border: #F9AE77;
+      --accent-tx: #FFFCF0;
+
+      --ok: #66800B;
+      --warn: #AD8301;
+      --warn-bg: #FAEEC6;
+      --warn-border: #ECCB60;
+      --danger: #AF3029;
+      --border-focus: #B7B5AC;
+
+      --seg-active-bg: #FFFCF0;
+      --knob: #FFFCF0;
+      --shadow-pop: 0 8px 24px rgba(16, 15, 15, 0.14);
+      --font: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --r: 6px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --bg: #100F0F;
+        --bg-2: #1C1B1A;
+        --ui: #282726;
+        --ui-2: #343331;
+        --ui-3: #403E3C;
+        --tx: #CECDC3;
+        --tx-2: #9F9D96;
+        --tx-3: #878580;
+
+        --accent: #DA702C;
+        --accent-hover: #EC8B49;
+        --accent-bg: #40200D;
+        --accent-border: #71320D;
+        --accent-tx: #100F0F;
+
+        --ok: #879A39;
+        --warn: #D0A215;
+        --warn-bg: #3A2D04;
+        --warn-border: #664D01;
+        --danger: #D14D41;
+        --border-focus: #575653;
+
+        --seg-active-bg: #2E2D2B;
+        --knob: #100F0F;
+        --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.55);
+      }
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #100F0F;
+      --bg-2: #1C1B1A;
+      --ui: #282726;
+      --ui-2: #343331;
+      --ui-3: #403E3C;
+      --tx: #CECDC3;
+      --tx-2: #9F9D96;
+      --tx-3: #878580;
+
+      --accent: #DA702C;
+      --accent-hover: #EC8B49;
+      --accent-bg: #40200D;
+      --accent-border: #71320D;
+      --accent-tx: #100F0F;
+
+      --ok: #879A39;
+      --warn: #D0A215;
+      --warn-bg: #3A2D04;
+      --warn-border: #664D01;
+      --danger: #D14D41;
+      --border-focus: #575653;
+
+      --seg-active-bg: #2E2D2B;
+      --knob: #100F0F;
+      --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.55);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--tx);
+      font-family: var(--font);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .page {
+      max-width: 660px;
+      margin: 0 auto;
+      padding: 16px 18px 76px;
+    }
+
+    /* 极简单行顶栏：左名称+版本，右状态+刷新 */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 10px;
+    }
+    .brand-inline {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+    }
+    .title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--tx);
+    }
+    .ver-tag {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--tx-3);
+      font-weight: 400;
+    }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .status-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--tx-2);
+      white-space: nowrap;
+    }
+    .header-sep {
+      width: 1px;
+      height: 12px;
+      background: var(--ui-2);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--tx-3);
+      flex-shrink: 0;
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--danger); }
+
+    .err-banner {
+      display: none;
+      margin: 0 0 10px;
+      padding: 8px 11px;
+      border-radius: var(--r);
+      border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+      background: color-mix(in srgb, var(--danger) 9%, transparent);
+      color: var(--danger);
+      font-size: 13px;
+    }
+    .err-banner.show { display: block; }
+
+    .acct-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--tx-2);
+      font-variant-numeric: tabular-nums;
+      min-width: 0;
+    }
+    .meta-line {
+      font-size: 13px;
+      color: var(--tx-2);
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .eye-btn {
+      border: none;
+      background: transparent;
+      color: var(--tx-3);
+      padding: 2px;
+      border-radius: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .eye-btn:hover { color: var(--tx); background: var(--ui); }
+
+    /* 分类标签栏 */
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      border-bottom: 1px solid var(--ui);
+      margin-bottom: 4px;
+    }
+    .tab-btn {
+      position: relative;
+      border: none;
+      background: transparent;
+      color: var(--tx-2);
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      padding: 9px 2px 10px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: color 0.12s ease;
+      white-space: nowrap;
+    }
+    .tab-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: none;
+    }
+    .tab-dot.show { display: inline-block; }
+    .tab-btn:hover { color: var(--tx); }
+    .tab-btn.active {
+      color: var(--tx);
+      font-weight: 600;
+    }
+    .tab-btn.active::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -1px;
+      height: 2px;
+      background: var(--accent);
+      border-radius: 2px 2px 0 0;
+    }
+
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* 细线分区 */
+    .section {
+      padding: 16px 0;
+      border-bottom: 1px solid var(--ui);
+    }
+    .section:last-child { border-bottom: none; }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      margin-bottom: 12px;
+    }
+    .section-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--tx-2);
+    }
+    .section-note {
+      font-size: 12.5px;
+      color: var(--tx-2);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 额度条 */
+    .quota-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .quota-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .quota-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .quota-label {
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--tx);
+      display: inline-flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .quota-reset {
+      font-size: 12.5px;
+      font-weight: 400;
+      color: var(--tx-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .quota-val {
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      color: var(--tx-2);
+    }
+    .quota-val strong {
+      font-weight: 600;
+      color: var(--tx);
+      margin-right: 8px;
+    }
+    .quota-val strong.warn { color: var(--warn); }
+    .quota-val strong.err { color: var(--danger); }
+
+    .bar {
+      position: relative;
+      height: 6px;
+      border-radius: 3px;
+      background: var(--ui);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 3px;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+    .bar-fill.warn { background: var(--warn); }
+    .bar-fill.err { background: var(--danger); }
+    .bar-cut {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--warn);
+    }
+    .bar-cut.block { background: var(--danger); }
+
+    .quota-sub {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--tx-2);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 16px;
+    }
+
+    /* 原生设置行 */
+    .rows { display: flex; flex-direction: column; }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      min-height: 46px;
+      padding: 8px 0;
+    }
+    .row + .row { border-top: 1px solid var(--ui); }
+    .row.row-disabled {
+      opacity: 0.45;
+      pointer-events: none;
+    }
+    .row-na {
+      font-size: 12.5px;
+      color: var(--tx-3);
+    }
+    .row-label { min-width: 0; }
+    .row-label .name {
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--tx);
+    }
+    .row-label .desc {
+      font-size: 12.5px;
+      color: var(--tx-2);
+      margin-top: 2px;
+    }
+    .row-ctrl {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    @media (max-width: 440px) {
+      .row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        padding: 10px 0;
+      }
+      .row-ctrl { width: 100%; }
+      .ctrl-w { width: 100% !important; }
+    }
+
+    .ctrl-w { width: 268px; }
+
+    /* 统一中性边框，移除突兀蓝色聚焦框与拥挤的原生数字上下箭头 */
+    input[type="text"], input[type="number"], textarea {
+      height: 34px;
+      padding: 0 11px;
+      border-radius: var(--r);
+      border: 1px solid var(--ui);
+      background: var(--bg-2);
+      color: var(--tx);
+      font-family: inherit;
+      font-size: 13.5px;
+      outline: none;
+      transition: border-color 0.12s ease, background-color 0.12s ease;
+    }
+    input[type="number"] {
+      appearance: textfield;
+      -moz-appearance: textfield;
+    }
+    input[type="number"]::-webkit-outer-spin-button,
+    input[type="number"]::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+    input:hover, textarea:hover { border-color: var(--ui-2); }
+    input:focus, textarea:focus {
+      border-color: var(--border-focus);
+      background: var(--bg);
+    }
+
+    /* 自定义 Flexoki 下拉框（与输入框边框完全一致，无突兀蓝框） */
+    .dd {
+      position: relative;
+      display: inline-block;
+    }
+    .dd-trigger {
+      width: 100%;
+      height: 34px;
+      padding: 0 30px 0 11px;
+      border-radius: var(--r);
+      border: 1px solid var(--ui);
+      background: var(--bg-2);
+      color: var(--tx);
+      font-family: inherit;
+      font-size: 13.5px;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      outline: none;
+      transition: border-color 0.12s ease, background-color 0.12s ease;
+    }
+    .dd-trigger:hover { border-color: var(--ui-2); }
+    .dd.open .dd-trigger, .dd-trigger:focus-visible {
+      border-color: var(--border-focus);
+      background: var(--bg);
+    }
+    .dd-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dd-caret {
+      position: absolute;
+      right: 11px;
+      top: 50%;
+      width: 7px;
+      height: 7px;
+      border-right: 1.6px solid var(--tx-2);
+      border-bottom: 1.6px solid var(--tx-2);
+      transform: translateY(-65%) rotate(45deg);
+      pointer-events: none;
+      transition: transform 0.12s ease;
+    }
+    .dd.open .dd-caret {
+      transform: translateY(-30%) rotate(-135deg);
+    }
+    .dd-menu {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: calc(100% + 4px);
+      z-index: 60;
+      max-height: 248px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: var(--ui-3) transparent;
+      padding: 4px;
+      border-radius: var(--r);
+      border: 1px solid var(--ui-2);
+      background: var(--bg-2);
+      box-shadow: var(--shadow-pop);
+      display: none;
+    }
+    .dd-menu::-webkit-scrollbar { width: 5px; }
+    .dd-menu::-webkit-scrollbar-track { background: transparent; }
+    .dd-menu::-webkit-scrollbar-thumb {
+      background: var(--ui-3);
+      border-radius: 999px;
+    }
+    .dd-menu::-webkit-scrollbar-button { display: none; }
+    .dd.open .dd-menu { display: block; }
+    .dd.up .dd-menu {
+      top: auto;
+      bottom: calc(100% + 4px);
+    }
+    .dd-opt {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--tx);
+      font-family: inherit;
+      font-size: 13.5px;
+      padding: 7px 9px;
+      border-radius: 4px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      text-align: left;
+      white-space: nowrap;
+    }
+    .dd-opt-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .dd-opt:hover { background: var(--ui); }
+    .dd-opt.selected {
+      background: var(--ui);
+      color: var(--tx);
+      font-weight: 600;
+    }
+    .dd-opt-tag {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--tx-2);
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .dd-opt.selected .dd-opt-tag {
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    /* 分段开关：选中态用干净底色块，不画突兀内边框 */
+    .seg {
+      display: inline-grid;
+      grid-template-columns: 1fr 1fr;
+      padding: 3px;
+      border-radius: var(--r);
+      background: var(--bg-2);
+      border: 1px solid var(--ui);
+      height: 34px;
+    }
+    .seg button {
+      border: none;
+      background: transparent;
+      color: var(--tx-2);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 500;
+      padding: 0 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+      outline: none;
+      transition: background-color 0.12s ease, color 0.12s ease;
+    }
+    .seg button:hover:not(.active) { color: var(--tx); }
+    .seg button.active {
+      background: var(--seg-active-bg);
+      color: var(--tx);
+      font-weight: 600;
+    }
+
+    /* 开关 */
+    .switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 13.5px;
+      color: var(--tx-2);
+    }
+    .switch input {
+      position: absolute;
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .switch-track {
+      width: 36px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--ui-2);
+      border: 1px solid var(--ui-3);
+      position: relative;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .switch-track::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--bg);
+      transition: transform 0.15s ease, background-color 0.15s ease;
+    }
+    .switch input:checked + .switch-track {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .switch input:checked + .switch-track::after {
+      transform: translateX(16px);
+      background: var(--knob);
+    }
+
+    /* 额度提醒配置区 */
+    .guard-body {
+      margin-top: 4px;
+    }
+    .guard-body.disabled {
+      opacity: 0.42;
+      pointer-events: none;
+    }
+    .pct-ctrl {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .num-unit {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--ui);
+      background: var(--bg-2);
+      border-radius: var(--r);
+      height: 32px;
+      padding: 0 8px 0 4px;
+      transition: border-color 0.12s ease, background-color 0.12s ease;
+    }
+    .num-unit:hover { border-color: var(--ui-2); }
+    .num-unit:focus-within {
+      border-color: var(--border-focus);
+      background: var(--bg);
+    }
+    .num-unit input {
+      width: 44px;
+      height: 30px;
+      border: none;
+      background: transparent;
+      text-align: center;
+      padding: 0 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .num-unit input:focus { border: none; background: transparent; }
+    .num-unit span {
+      font-size: 12.5px;
+      color: var(--tx-2);
+      user-select: none;
+    }
+
+    .preset-group {
+      display: inline-flex;
+      gap: 4px;
+    }
+    .preset {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 5px;
+      border: 1px solid var(--ui);
+      background: transparent;
+      color: var(--tx-2);
+      font-family: var(--mono);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .preset:hover { background: var(--ui-2); color: var(--tx); }
+    .preset.active {
+      background: var(--accent-bg);
+      color: var(--accent);
+      border-color: var(--accent-border);
+      font-weight: 600;
+    }
+
+    /* 提醒条 */
+    .notice {
+      margin: 8px 0 4px;
+      padding: 8px 11px;
+      border-radius: var(--r);
+      border: 1px solid var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 13px;
+      display: none;
+    }
+    .notice.show { display: block; }
+
+    /* 追加提示词编辑框：独立分页下留足编辑空间，禁右下角拖拉角 + 细滚动条 */
+    textarea {
+      width: 100%;
+      height: 288px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.6;
+      resize: none;
+      scrollbar-width: thin;
+      scrollbar-color: var(--ui-3) transparent;
+    }
+    textarea::-webkit-scrollbar, body::-webkit-scrollbar { width: 5px; height: 5px; }
+    textarea::-webkit-scrollbar-track, body::-webkit-scrollbar-track { background: transparent; }
+    textarea::-webkit-scrollbar-thumb, body::-webkit-scrollbar-thumb {
+      background: var(--ui-3);
+      border-radius: 999px;
+    }
+    textarea::-webkit-scrollbar-button, body::-webkit-scrollbar-button { display: none; }
+    textarea::-webkit-scrollbar-corner { background: transparent; }
+    textarea:disabled { opacity: 0.45; }
+
+    .mono-path {
+      margin-top: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--tx-2);
+      word-break: break-all;
+    }
+
+    /* 环境检测列表：统一单行高度与对齐，仅异常时展开红字提示 */
+    .env-list {
+      display: flex;
+      flex-direction: column;
+    }
+    .env-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 9px 0;
+    }
+    .env-item + .env-item { border-top: 1px solid var(--ui); }
+    .env-main {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 22px;
+    }
+    .env-name {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--tx);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .env-hint {
+      padding-left: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--danger);
+      word-break: break-all;
+    }
+    .env-val {
+      font-size: 13px;
+      color: var(--tx-2);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+      text-align: right;
+    }
+
+    /* 版本与更新状态文字 */
+    .update-status {
+      font-size: 13px;
+      color: var(--tx-2);
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .update-status.ok { color: var(--ok); }
+    .update-status.warn { color: var(--accent); font-weight: 500; }
+    .update-status.err { color: var(--danger); }
+    .btn.sm {
+      height: 28px;
+      padding: 0 10px;
+      font-size: 12.5px;
+    }
+
+    /* 按钮 */
+    .btn {
+      height: 34px;
+      padding: 0 13px;
+      border-radius: var(--r);
+      border: 1px solid var(--ui);
+      background: transparent;
+      color: var(--tx);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--ui-2); }
+    .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+    .btn.link {
+      border-color: transparent;
+      color: var(--tx-2);
+      height: 28px;
+      padding: 0 8px;
+      font-size: 13px;
+    }
+    .btn.link:hover:not(:disabled) { color: var(--tx); background: var(--ui-2); }
+    .btn.primary {
+      background: var(--accent);
+      color: var(--accent-tx);
+      border-color: var(--accent);
+      padding: 0 15px;
+      font-weight: 600;
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .kbd {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      border: 1px solid currentColor;
+      opacity: 0.7;
+    }
+
+    /* 底部固定栏 */
+    .footer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: var(--bg);
+      border-top: 1px solid var(--ui);
+      z-index: 20;
+    }
+    .footer-inner {
+      max-width: 660px;
+      margin: 0 auto;
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .toast {
+      font-size: 13px;
+      color: var(--tx-2);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .toast.ok { color: var(--ok); }
+    .toast.warn { color: var(--warn); }
+    .toast.err { color: var(--danger); }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div class="brand-inline">
+        <h1 class="title">hip-agy-codex</h1>
+        <span id="pluginVer" class="ver-tag">0.1.0</span>
+      </div>
+      <div class="header-right">
+        <span class="status-inline">
+          <span id="connDot" class="dot"></span>
+          <span id="connText">连接中</span>
+        </span>
+        <span class="header-sep" aria-hidden="true"></span>
+        <button id="btnRefresh" class="btn link" type="button">刷新</button>
+      </div>
+    </header>
+
+    <div id="errBanner" class="err-banner"></div>
+
+    <nav class="tabs" role="tablist" aria-label="设置分类">
+      <button type="button" class="tab-btn active" role="tab" data-tab="general">常规</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="safety">权限与保护</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="prompt">提示词</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="system">环境与更新<span id="tabUpdateDot" class="tab-dot" aria-hidden="true"></span></button>
+    </nav>
+
+    <!-- 标签 1：常规 -->
+    <div id="panel-general" class="tab-panel active" role="tabpanel">
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">账号与额度</h2>
+          <div class="acct-inline">
+            <span id="accountMeta" class="meta-line">读取中...</span>
+            <button id="btnToggleEmail" class="eye-btn" type="button" title="显示账号" aria-label="显示或隐藏账号" style="display:none;"></button>
+          </div>
+        </div>
+        <div id="quotaList" class="quota-stack">
+          <div class="meta-line">加载中...</div>
+        </div>
+        <div id="quotaFoot" class="quota-sub" style="display:none;"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">模型配置</h2>
+          <span id="effectiveModelMeta" class="section-note">读取中...</span>
+        </div>
+        <div class="rows">
+          <div class="row">
+            <div class="row-label">
+              <div class="name">默认模型</div>
+              <div class="desc">默认同步本机 config.toml</div>
+            </div>
+            <div class="row-ctrl">
+              <div id="ddModel" class="dd ctrl-w"></div>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-label">
+              <div class="name">思考深度</div>
+              <div class="desc">按任务复杂度选择</div>
+            </div>
+            <div class="row-ctrl">
+              <div id="ddEffort" class="dd ctrl-w"></div>
+            </div>
+          </div>
+
+          <div id="persistentWarn" class="notice">
+            persistent 最长可持续运行 24 小时，日常开发请选 low / medium / high。
+          </div>
+
+          <div class="row">
+            <div class="row-label">
+              <div class="name">响应速度</div>
+              <div class="desc">2x 极速消耗配额更快</div>
+            </div>
+            <div class="row-ctrl">
+              <div class="seg ctrl-w" role="group" aria-label="响应速度">
+                <button type="button" data-tier="default">标准</button>
+                <button type="button" data-tier="priority">2x 极速</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 标签 2：权限与保护 -->
+    <div id="panel-safety" class="tab-panel" role="tabpanel">
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">审批与沙盒</h2>
+          <span class="section-note">保存即生效</span>
+        </div>
+        <div class="rows">
+          <div class="row">
+            <div class="row-label">
+              <div class="name">审批方式</div>
+              <div class="desc">自动审批由 Codex 风险评审放行</div>
+            </div>
+            <div class="row-ctrl">
+              <div class="seg ctrl-w" role="group" aria-label="审批方式">
+                <button type="button" data-reviewer="auto_review">自动审批</button>
+                <button type="button" data-reviewer="user">手动审批</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-label"><div class="name">审批时机</div></div>
+            <div class="row-ctrl"><div id="ddPolicy" class="dd ctrl-w"></div></div>
+          </div>
+
+          <div class="row">
+            <div class="row-label"><div class="name">沙盒权限</div></div>
+            <div class="row-ctrl"><div id="ddSandbox" class="dd ctrl-w"></div></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">低额度提醒</h2>
+          <label class="switch">
+            <input id="quotaGuardEnabled" type="checkbox" />
+            <span class="switch-track"></span>
+            <span>开启</span>
+          </label>
+        </div>
+
+        <div id="guardBody" class="guard-body">
+          <div class="rows">
+            <div class="row">
+              <div class="row-label">
+                <div class="name">触发方式</div>
+                <div class="desc">不中断进行中任务，由主 Agent 决定</div>
+              </div>
+              <div class="row-ctrl">
+                <div class="seg ctrl-w" role="group" aria-label="低额度触发方式">
+                  <button type="button" data-qmode="warn">提醒主 Agent</button>
+                  <button type="button" data-qmode="block">阻止新任务</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="rowQuota5h" class="row">
+              <div class="row-label">
+                <div class="name">5 小时额度阈值</div>
+                <div id="descQuota5h" class="desc">填 0 不监控</div>
+              </div>
+              <div class="row-ctrl pct-ctrl">
+                <div class="num-unit">
+                  <input id="quota5hInput" type="number" inputmode="numeric" min="0" max="99" value="10" />
+                  <span>%</span>
+                </div>
+                <div class="preset-group" data-for="5h">
+                  <button type="button" class="preset" data-pct="5">5%</button>
+                  <button type="button" class="preset" data-pct="10">10%</button>
+                  <button type="button" class="preset" data-pct="20">20%</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="rowQuotaWeekly" class="row">
+              <div class="row-label">
+                <div class="name">周额度阈值</div>
+                <div id="descQuotaWeekly" class="desc">填 0 不监控</div>
+              </div>
+              <div class="row-ctrl pct-ctrl">
+                <div class="num-unit">
+                  <input id="quotaWeeklyInput" type="number" inputmode="numeric" min="0" max="99" value="10" />
+                  <span>%</span>
+                </div>
+                <div class="preset-group" data-for="weekly">
+                  <button type="button" class="preset" data-pct="5">5%</button>
+                  <button type="button" class="preset" data-pct="10">10%</button>
+                  <button type="button" class="preset" data-pct="20">20%</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 标签 3：提示词 -->
+    <div id="panel-prompt" class="tab-panel" role="tabpanel">
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">Codex 追加提示词</h2>
+          <div class="row-ctrl">
+            <button id="btnResetGuardrails" class="btn link" type="button">恢复默认</button>
+            <label class="switch">
+              <input id="guardrailsEnabled" type="checkbox" />
+              <span class="switch-track"></span>
+              <span>启用</span>
+            </label>
+          </div>
+        </div>
+        <div class="meta-line" style="margin: 0 0 10px;">仅发给 Codex，保存后下轮生效。</div>
+        <textarea id="guardrailsText" spellcheck="false"></textarea>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">会话控制</h2>
+        </div>
+        <div class="rows">
+          <div class="row">
+            <div class="row-label">
+              <div class="name">长任务回报间隔</div>
+              <div class="desc">到点先回报进度，后台继续跑</div>
+            </div>
+            <div class="row-ctrl">
+              <div id="ddWait" class="dd ctrl-w"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 标签 4：环境与更新 -->
+    <div id="panel-system" class="tab-panel" role="tabpanel">
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">环境检测</h2>
+          <span id="envPlatform" class="section-note"></span>
+        </div>
+        <div id="envList" class="env-list">
+          <div class="meta-line">检测中...</div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">版本与更新</h2>
+        </div>
+        <div class="rows">
+          <div class="row">
+            <div class="row-label">
+              <div class="name">当前版本</div>
+              <div id="updateStatusText" class="desc update-status">插件版本 v0.1.0</div>
+            </div>
+            <div class="row-ctrl">
+              <button id="btnCheckUpdate" class="btn link" type="button">检查更新</button>
+              <button id="btnApplyUpdate" class="btn primary sm" type="button" style="display:none;">一键更新</button>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-label">
+              <div class="name">自动更新</div>
+              <div class="desc">发现新版后台静默升级（仅正式安装目录生效）</div>
+            </div>
+            <div class="row-ctrl">
+              <label class="switch">
+                <input id="autoUpdateEnabled" type="checkbox" />
+                <span class="switch-track"></span>
+                <span>开启</span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div id="configPathText" class="mono-path"></div>
+      </section>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span id="toast" class="toast">已同步</span>
+      <button id="btnSave" class="btn primary" type="button">保存并生效 <span class="kbd" id="saveKbd">Ctrl+S</span></button>
+    </div>
+  </footer>
+
+  <!--__INLINE_SCRIPT__-->
+</body>
+</html>
