@@ -19,5 +19,5 @@ Use `hip-agy-codex_mcp` tools directly (never shell out to `codex exec`):
 1. Call `info(models)` before picking models; never hardcode slugs or efforts.
 2. Match effort to task (`low`/`medium` routine; `high`+ complex only). Avoid `persistent` unless asked.
 3. Pass clear goal, call-path context, file paths, exact errors, non-goals, and acceptance checks.
-4. `waitSeconds` only limits one call's wait time—never interrupts Codex. Use `0` for async start and supervise via `status`/`wait`/`steer`.
+4. Keep `waitSeconds` and `defaultWaitSeconds` within 0–150 seconds (<=150s per call). Use `0` for async start. Repeat `control(action="wait")` as needed. Codex keeps running in the background without a total time limit.
 5. On `quotaAlert`, decide whether to downgrade effort/model, take over locally, or pause; always verify Codex diffs/claims against source.

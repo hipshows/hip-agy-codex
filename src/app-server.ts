@@ -86,6 +86,10 @@ export class CodexAppServerClient {
     this.child = child;
     this.activeBinKey = binKey;
 
+    child.stdin?.on("error", (err) => {
+      this.handleProcessClosed(child, `codex app-server stdin 写入失败: ${err.message}`);
+    });
+
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => this.handleStdoutChunk(chunk));
 
@@ -120,7 +124,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "hip-agy-codex",
             title: "hip-agy-codex",
-            version: "0.1.0",
+            version: "0.1.1",
           },
           capabilities: {
             experimentalApi: true,

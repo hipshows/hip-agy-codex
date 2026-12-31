@@ -259,10 +259,10 @@ const PLAN_LABELS: Record<string, string> = {
 
 const WAIT_PRESETS: DropdownOption[] = [
   { value: "0", label: "立即后台运行", tag: "不阻塞" },
+  { value: "30", label: "每 30 秒回报进度", tag: "30s" },
   { value: "60", label: "每 1 分钟回报进度", tag: "60s" },
   { value: "120", label: "每 2 分钟回报进度", tag: "默认" },
-  { value: "300", label: "每 5 分钟回报进度", tag: "300s" },
-  { value: "600", label: "每 10 分钟回报进度", tag: "600s" },
+  { value: "150", label: "每 2 分 30 秒回报进度", tag: "150s" },
 ];
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -344,7 +344,7 @@ function collectFormPayload() {
     quotaWeeklyMinRemainingPercent: readNum(elQuotaWeeklyInput),
     guardrailsEnabled: elGuardrailsEnabled.checked,
     guardrailsText: elGuardrailsText.value,
-    defaultWaitSeconds: Math.max(0, Math.min(3600, Math.round(Number(ddWait.getValue()) || 0))),
+    defaultWaitSeconds: Math.max(0, Math.min(150, Math.round(Number(ddWait.getValue()) || 0))),
     autoUpdate: elAutoUpdateEnabled.checked,
   };
 }
@@ -709,7 +709,7 @@ function renderState(state: PanelState) {
   liveCodexCfg = state.codexLiveConfig ?? null;
   lastQuota = state.account?.quota ?? null;
 
-  const pluginVer = state.pluginVersion || "0.1.0";
+  const pluginVer = state.pluginVersion || "0.1.1";
   elPluginVer.textContent = pluginVer;
   if (!btnApplyUpdate.dataset.version) {
     elUpdateStatusText.textContent = `v${pluginVer}`;
@@ -814,7 +814,7 @@ function renderState(state: PanelState) {
   }
 }
 
-const app = new App({ name: "hip-agy-codex", version: "0.1.0" }, {});
+const app = new App({ name: "hip-agy-codex", version: "0.1.1" }, {});
 
 function inferThemeFromColor(colorStr?: string): "dark" | "light" | null {
   if (!colorStr) return null;

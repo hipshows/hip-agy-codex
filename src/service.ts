@@ -2,6 +2,7 @@ import { CodexAppServerClient } from "./app-server.js";
 import { cwdEquals, detectCodexVersion, normalizeCwd } from "./codex-path.js";
 import {
   buildEffectiveDeveloperInstructions,
+  clampWaitSeconds,
   ConfigStore,
   DEFAULT_GUARDRAILS,
   toSandboxPolicy,
@@ -222,6 +223,8 @@ function evaluateQuotaAlert(
   };
 }
 
+const FULL_RATE_LIMITS_TTL_MS = 15_000;
+
 export class CodexBridgeService {
   readonly configStore: ConfigStore;
   readonly state: ThreadStateManager;
@@ -229,6 +232,7 @@ export class CodexBridgeService {
   private lastRateLimitsRaw: Record<string, unknown> | null = null;
   private lastOrdinaryUsageAllowed: boolean | null = null;
   private lastRateLimitsAt = 0;
+  private lastFullRateLimitsAt = 0;
 
   constructor(configStore?: ConfigStore) {
     this.configStore = configStore ?? new ConfigStore();
@@ -253,9 +257,10 @@ export class CodexBridgeService {
   }
 
   private getCachedQuotaAlert(cfg: CodexControlConfig): QuotaAlert | undefined {
-    if (!this.lastRateLimitsRaw && this.lastOrdinaryUsageAllowed !== false) return undefined;
-    const windows = this.lastRateLimitsRaw ? parseQuotaWindows(this.lastRateLimitsRaw) : [];
-    return evaluateQuotaAlert(windows, cfg, this.lastOrdinaryUsageAllowed);
+    if (!this.lastRateLimitsRaw) return undefined;
+    const allowed =
+      Date.now() - this.lastFullRateLimitsAt < FULL_RATE_LIMITS_TTL_MS ? this.lastOrdinaryUsageAllowed : null;
+    return evaluateQuotaAlert(parseQuotaWindows(this.lastRateLimitsRaw), cfg, allowed);
   }
 
   private async rpc<T = Record<string, unknown>>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
@@ -304,7 +309,8 @@ export class CodexBridgeService {
   async getQuota(opts?: { includeUsageHistory?: boolean; forceRefresh?: boolean }): Promise<QuotaSnapshot> {
     const cfg = this.configStore.load();
     let rlRes: Record<string, unknown> | null = null;
-    const cacheFresh = !opts?.forceRefresh && this.lastRateLimitsRaw && Date.now() - this.lastRateLimitsAt < 15_000;
+    const cacheFresh =
+      !opts?.forceRefresh && this.lastRateLimitsRaw && Date.now() - this.lastFullRateLimitsAt < FULL_RATE_LIMITS_TTL_MS;
 
     if (cacheFresh) {
       rlRes = {
@@ -318,6 +324,7 @@ export class CodexBridgeService {
         this.lastOrdinaryUsageAllowed =
           typeof rlRes.ordinaryUsageAllowed === "boolean" ? rlRes.ordinaryUsageAllowed : null;
         this.lastRateLimitsAt = Date.now();
+        this.lastFullRateLimitsAt = this.lastRateLimitsAt;
       }
     }
 
@@ -376,20 +383,15 @@ export class CodexBridgeService {
   private async evaluateQuotaBeforeRun(
     cfg: CodexControlConfig,
     ignoreQuotaGuard?: boolean
-  ): Promise<{ blocked?: Record<string, unknown>; alert?: QuotaAlert }> {
-    if (ignoreQuotaGuard || !cfg.quotaGuardEnabled) return {};
+  ): Promise<Record<string, unknown> | undefined> {
+    if (ignoreQuotaGuard || !cfg.quotaGuardEnabled) return;
     const quota = await this.getQuota({ includeUsageHistory: false, forceRefresh: false });
-    if (!quota.quotaAlert?.triggered) return {};
-    if (cfg.quotaGuardMode === "block") {
-      return {
-        blocked: {
-          status: "blocked_by_quota",
-          error: quota.quotaAlert.message,
-          quotaAlert: quota.quotaAlert,
-        },
-      };
-    }
-    return { alert: quota.quotaAlert };
+    if (!quota.quotaAlert?.triggered || cfg.quotaGuardMode !== "block") return;
+    return {
+      status: "blocked_by_quota",
+      error: quota.quotaAlert.message,
+      quotaAlert: quota.quotaAlert,
+    };
   }
 
   async getAccount(): Promise<Record<string, unknown>> {
@@ -453,7 +455,7 @@ export class CodexBridgeService {
     });
   }
 
-  async readThread(threadId: string, lastTurns = 4): Promise<Record<string, unknown>> {
+  async readThread(threadId: string, lastTurns = 4, fullReply = false): Promise<Record<string, unknown>> {
     const res = await this.rpc<{ thread?: Record<string, unknown> }>("thread/read", {
       threadId,
       includeTurns: true,
@@ -490,7 +492,7 @@ export class CodexBridgeService {
         turnId: asStr(turn.id),
         status: asStr(turn.status),
         user: userText,
-        reply: replyText.length > 4000 ? `${replyText.slice(0, 4000)}...[已截断]` : replyText,
+        reply: !fullReply && replyText.length > 4000 ? `${replyText.slice(0, 4000)}...[已截断]` : replyText,
         ...(files.size > 0 ? { changedFiles: [...files] } : {}),
       };
     });
@@ -524,8 +526,8 @@ export class CodexBridgeService {
     waitSeconds?: number;
   }): Promise<Record<string, unknown>> {
     const cfg = this.configStore.load();
-    const quotaCheck = await this.evaluateQuotaBeforeRun(cfg, opts.ignoreQuotaGuard);
-    if (quotaCheck.blocked) return quotaCheck.blocked;
+    const blocked = await this.evaluateQuotaBeforeRun(cfg, opts.ignoreQuotaGuard);
+    if (blocked) return blocked;
 
     const explicitCwd = opts.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : undefined;
     const effectiveModel = (opts.model ?? cfg.model).trim() || undefined;
@@ -534,7 +536,7 @@ export class CodexBridgeService {
     const effectiveSandbox: SandboxMode = opts.sandbox ?? cfg.sandbox;
     const effectiveApprovalPolicy: ApprovalPolicy = opts.approvalPolicy ?? cfg.approvalPolicy;
     const effectiveReviewer: ApprovalsReviewer = opts.approvalsReviewer ?? cfg.approvalsReviewer;
-    const waitSeconds = opts.waitSeconds ?? cfg.defaultWaitSeconds;
+    const waitSeconds = clampWaitSeconds(opts.waitSeconds, cfg.defaultWaitSeconds);
 
     const devInstr = buildEffectiveDeveloperInstructions(cfg, {
       developerInstructions: opts.developerInstructions,
@@ -684,7 +686,7 @@ export class CodexBridgeService {
     if (guardrailsHotReloaded) {
       summary.guardrailsHotReloaded = true;
     }
-    const postAlert = this.getCachedQuotaAlert(cfg) ?? quotaCheck.alert;
+    const postAlert = this.getCachedQuotaAlert(cfg);
     if (postAlert) {
       summary.quotaAlert = postAlert;
     }
@@ -704,16 +706,36 @@ export class CodexBridgeService {
     ignoreQuotaGuard?: boolean;
     waitSeconds?: number;
   }): Promise<Record<string, unknown>> {
+    const instructions = opts.instructions?.trim();
+    const mode =
+      opts.target ?? (opts.commitSha ? "commit" : opts.baseBranch ? "baseBranch" : instructions ? "custom" : "uncommitted");
+    if (instructions && mode !== "custom") {
+      throw new Error('instructions 仅支持 target="custom" 的评审');
+    }
+    let reviewTarget: Record<string, unknown>;
+    if (mode === "baseBranch") {
+      if (!opts.baseBranch) throw new Error("baseBranch 评审模式必须提供 baseBranch");
+      reviewTarget = { type: "baseBranch", branch: opts.baseBranch };
+    } else if (mode === "commit") {
+      if (!opts.commitSha) throw new Error("commit 评审模式必须提供 commitSha");
+      reviewTarget = { type: "commit", sha: opts.commitSha, ...(opts.commitTitle ? { title: opts.commitTitle } : {}) };
+    } else if (mode === "custom") {
+      if (!instructions) throw new Error("custom 评审模式必须提供 instructions");
+      reviewTarget = { type: "custom", instructions: opts.instructions };
+    } else {
+      reviewTarget = { type: "uncommittedChanges" };
+    }
+
     const cfg = this.configStore.load();
-    const quotaCheck = await this.evaluateQuotaBeforeRun(cfg, opts.ignoreQuotaGuard);
-    if (quotaCheck.blocked) return quotaCheck.blocked;
+    const blocked = await this.evaluateQuotaBeforeRun(cfg, opts.ignoreQuotaGuard);
+    if (blocked) return blocked;
 
     const explicitCwd = opts.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : undefined;
     const explicitModel = opts.model?.trim() || undefined;
     const explicitEffort = opts.effort?.trim() || undefined;
     const effectiveModel = (explicitModel ?? cfg.model).trim() || undefined;
     const effectiveEffort = (explicitEffort ?? cfg.effort).trim() || undefined;
-    const waitSeconds = opts.waitSeconds ?? cfg.defaultWaitSeconds;
+    const waitSeconds = clampWaitSeconds(opts.waitSeconds, cfg.defaultWaitSeconds);
     const devInstr = buildEffectiveDeveloperInstructions(cfg);
 
     let activeThreadId = opts.threadId?.trim() || "";
@@ -768,21 +790,6 @@ export class CodexBridgeService {
       }
     }
 
-    let reviewTarget: Record<string, unknown>;
-    const mode = opts.target ?? (opts.commitSha ? "commit" : opts.baseBranch ? "baseBranch" : opts.instructions ? "custom" : "uncommitted");
-    if (mode === "baseBranch") {
-      if (!opts.baseBranch) throw new Error("baseBranch 评审模式必须提供 baseBranch");
-      reviewTarget = { type: "baseBranch", branch: opts.baseBranch };
-    } else if (mode === "commit") {
-      if (!opts.commitSha) throw new Error("commit 评审模式必须提供 commitSha");
-      reviewTarget = { type: "commit", sha: opts.commitSha, ...(opts.commitTitle ? { title: opts.commitTitle } : {}) };
-    } else if (mode === "custom") {
-      if (!opts.instructions) throw new Error("custom 评审模式必须提供 instructions");
-      reviewTarget = { type: "custom", instructions: opts.instructions };
-    } else {
-      reviewTarget = { type: "uncommittedChanges" };
-    }
-
     const revRes = await this.rpc<{ turn?: Record<string, unknown>; reviewThreadId?: string }>("review/start", {
       threadId: activeThreadId,
       delivery: "inline",
@@ -794,7 +801,7 @@ export class CodexBridgeService {
 
     await this.state.waitFor([revThreadId], "all", waitSeconds);
     const summary = this.state.buildSummary(revThreadId);
-    const postAlert = this.getCachedQuotaAlert(cfg) ?? quotaCheck.alert;
+    const postAlert = this.getCachedQuotaAlert(cfg);
     if (postAlert) {
       summary.quotaAlert = postAlert;
     }
@@ -863,7 +870,8 @@ export class CodexBridgeService {
       if (ids.length === 0) {
         return { settled: true, threads: [] };
       }
-      const settled = await this.state.waitFor(ids, opts.waitMode ?? "all", opts.waitSeconds ?? cfg.defaultWaitSeconds);
+      const waitSeconds = clampWaitSeconds(opts.waitSeconds, cfg.defaultWaitSeconds);
+      const settled = await this.state.waitFor(ids, opts.waitMode ?? "all", waitSeconds);
       const alert = this.getCachedQuotaAlert(cfg);
       return {
         settled,
@@ -897,8 +905,33 @@ export class CodexBridgeService {
     }
 
     if (opts.action === "compact") {
-      await this.rpc("thread/compact/start", { threadId });
-      return { ok: true, threadId, action: "compact_started" };
+      let st = this.state.get(threadId);
+      if (st && this.state.hasActiveWork(st)) throw new Error(`线程 ${threadId} 有活动任务或待处理请求，无法压缩`);
+      if (!st?.loaded) {
+        const res = await this.rpc("thread/resume", { threadId, excludeTurns: true });
+        st = this.state.getOrCreate(threadId, {
+          loaded: true,
+          cwd: asStr(asObj(res.thread).cwd) || asStr(res.cwd),
+          model: asStr(res.model),
+        });
+      }
+      const waitSeconds = clampWaitSeconds(opts.waitSeconds, cfg.defaultWaitSeconds);
+      const waiter = waitSeconds > 0 ? this.state.waitForNextCompletion(threadId, waitSeconds) : null;
+      try {
+        await this.rpc("thread/compact/start", { threadId });
+      } catch (err) {
+        waiter?.cancel();
+        throw err;
+      }
+      const settled = waiter ? await waiter.promise : false;
+      return {
+        ok: true,
+        threadId,
+        action: "compact",
+        settled,
+        status: st.status,
+        ...(st.status === "failed" && st.lastError ? { error: st.lastError } : {}),
+      };
     }
 
     if (opts.action === "revert") {
@@ -931,7 +964,7 @@ export class CodexBridgeService {
     waitSeconds?: number;
   }): Promise<Record<string, unknown>> {
     const req = this.state.respondPending(this.client, opts);
-    const waitSeconds = opts.waitSeconds ?? 60;
+    const waitSeconds = clampWaitSeconds(opts.waitSeconds, 60);
     if (waitSeconds > 0) {
       await this.state.waitFor([req.threadId], "all", waitSeconds);
     }

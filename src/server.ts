@@ -71,6 +71,7 @@ server.registerTool(
       limit: z.number().int().min(1).max(50).optional(),
       threadId: z.string().optional(),
       lastTurns: z.number().int().min(1).max(20).optional(),
+      fullReply: z.boolean().optional(),
       includeHidden: z.boolean().optional(),
     },
   },
@@ -103,7 +104,7 @@ server.registerTool(
       }
       if (args.action === "read") {
         if (!args.threadId) throw new Error("action='read' 需要提供 threadId");
-        return toTextResult(await service.readThread(args.threadId, args.lastTurns));
+        return toTextResult(await service.readThread(args.threadId, args.lastTurns, args.fullReply));
       }
       const cfg = service.configStore.load();
       const liveDefaults = service.client.isRunning() ? await service.getCodexLiveConfig().catch(() => null) : null;
@@ -149,7 +150,7 @@ server.registerTool(
       developerInstructions: z.string().optional(),
       disableGuardrails: z.boolean().optional(),
       ignoreQuotaGuard: z.boolean().optional(),
-      waitSeconds: z.number().min(0).max(3600).optional(),
+      waitSeconds: z.number().min(0).max(150).optional(),
     },
   },
   async (args) => {
@@ -186,7 +187,7 @@ server.registerTool(
       model: z.string().optional(),
       effort: z.string().optional(),
       ignoreQuotaGuard: z.boolean().optional(),
-      waitSeconds: z.number().min(0).max(3600).optional(),
+      waitSeconds: z.number().min(0).max(150).optional(),
     },
   },
   async (args) => {
@@ -214,7 +215,7 @@ const configPatchSchema = z.object({
   quotaGuardMode: z.enum(["warn", "block"]).optional(),
   quota5hMinRemainingPercent: z.number().int().min(0).max(99).optional(),
   quotaWeeklyMinRemainingPercent: z.number().int().min(0).max(99).optional(),
-  defaultWaitSeconds: z.number().min(0).max(3600).optional(),
+  defaultWaitSeconds: z.number().min(0).max(150).optional(),
   autoUpdate: z.boolean().optional(),
 });
 
@@ -245,7 +246,7 @@ server.registerTool(
       threadId: z.string().optional(),
       threadIds: z.array(z.string()).optional(),
       waitMode: z.enum(["all", "any"]).optional(),
-      waitSeconds: z.number().min(0).max(3600).optional(),
+      waitSeconds: z.number().min(0).max(150).optional(),
       steerText: z.string().optional(),
       beforeTurnId: z.string().optional(),
       config: configPatchSchema.optional(),
@@ -280,7 +281,7 @@ server.registerTool(
       decision: z.enum(["accept", "acceptForSession", "decline", "cancel"]).optional(),
       answer: z.string().optional(),
       answers: z.record(z.array(z.string())).optional(),
-      waitSeconds: z.number().min(0).max(3600).optional(),
+      waitSeconds: z.number().min(0).max(150).optional(),
     },
   },
   async (args) => {
@@ -369,7 +370,7 @@ server.registerTool(
       quotaGuardMode: z.enum(["warn", "block"]).optional(),
       quota5hMinRemainingPercent: z.number().int().min(0).max(99).optional(),
       quotaWeeklyMinRemainingPercent: z.number().int().min(0).max(99).optional(),
-      defaultWaitSeconds: z.number().min(0).max(3600).optional(),
+      defaultWaitSeconds: z.number().min(0).max(150).optional(),
       autoUpdate: z.boolean().optional(),
       codexBin: z.string().optional(),
     },

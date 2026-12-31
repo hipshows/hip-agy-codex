@@ -94,6 +94,14 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(byName.get("review").annotations?.readOnlyHint, true);
     assert.equal(byName.get("settings").annotations?.readOnlyHint, true);
     assert.equal(byName.get("chat").annotations?.readOnlyHint, false);
+    assert.equal(byName.get("info").inputSchema.properties.fullReply.type, "boolean");
+    for (const name of ["chat", "review", "control", "respond"]) {
+      const wait = byName.get(name).inputSchema.properties.waitSeconds;
+      assert.equal(wait.minimum, 0);
+      assert.equal(wait.maximum, 150);
+    }
+    assert.equal(byName.get("control").inputSchema.properties.config.properties.defaultWaitSeconds.maximum, 150);
+    assert.equal(byName.get("app_save_settings").inputSchema.properties.defaultWaitSeconds.maximum, 150);
     const settingsTool = byName.get("settings");
     assert.equal(settingsTool._meta?.ui?.resourceUri, "ui://hip-agy-codex/settings.html");
     assert.equal(settingsTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.length, 2);
@@ -472,4 +480,200 @@ test("state manager enforces strict approval decisions, idempotent turn init, fi
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("bridge service regression checks", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hip-agy-codex-service-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  await esbuild.build({
+    entryPoints: ["service.ts", "config.ts"].map((file) => path.join(rootDir, "src", file)),
+    bundle: true,
+    platform: "node",
+    target: "node20",
+    format: "esm",
+    outdir: tmpDir,
+    outExtension: { ".js": ".mjs" },
+  });
+  const { CodexBridgeService } = await import(pathToFileURL(path.join(tmpDir, "service.mjs")).href);
+  const { ConfigStore, defaultConfig } = await import(pathToFileURL(path.join(tmpDir, "config.mjs")).href);
+  const bridge = (cfg = {}) => new CodexBridgeService({ load: () => ({ ...defaultConfig(), ...cfg }) });
+
+  await t.test("stdin errors reject the handshake and disconnect only once", async (t) => {
+    const { client, state } = bridge();
+    const disconnect = t.mock.method(state, "onDisconnect");
+    const connecting = client.ensureConnected(process.execPath);
+    const child = client.child;
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    child.kill();
+    child.stdin.emit("error", new Error("write EOF"));
+    child.stdin.emit("error", new Error("EPIPE"));
+    await assert.rejects(connecting, /stdin.*write EOF/);
+    await closed;
+    assert.equal(disconnect.mock.callCount(), 1);
+    assert.equal(client.pending.size, 0);
+  });
+
+  await t.test("fullReply bypasses the history limit while summaries stay capped", async () => {
+    const svc = bridge();
+    const text = "x".repeat(12_001);
+    const turn = { id: "a", status: "completed", items: [{ type: "agentMessage", text }] };
+    svc.state.handleNotification("turn/completed", { threadId: "t", turn });
+    const summary = svc.state.buildSummary("t");
+    assert.equal(summary.reply.indexOf("\n"), 12_000);
+    assert.ok(summary.reply.includes('info(action="read", fullReply=true)'));
+    svc.rpc = async () => ({ thread: { turns: [turn] } });
+    assert.equal((await svc.readThread("t")).turns[0].reply, text.slice(0, 4000) + "...[已截断]");
+    assert.equal((await svc.readThread("t", 1, true)).turns[0].reply, text);
+  });
+
+  await t.test("context usage is finite and independent of cumulative session totals", () => {
+    const { state } = bridge();
+    const total = { inputTokens: 900, cachedInputTokens: 700, outputTokens: 100, totalTokens: 1000 };
+    const update = (totalTokens) => state.handleNotification("thread/tokenUsage/updated", {
+      threadId: "t", tokenUsage: { total, last: { totalTokens }, modelContextWindow: 4096 },
+    });
+    update(230);
+    assert.deepEqual(state.getSessionTokenTotals(), { input: 900, cached: 700, output: 100, total: 1000 });
+    assert.equal(state.buildSummary("t").usage.contextTokens, 230);
+    assert.equal(state.buildSummary("t").usage.contextWindow, 4096);
+    update(Infinity);
+    assert.equal(state.buildSummary("t").usage.contextTokens, undefined);
+  });
+
+  await t.test("retry notices stay transient and non-failed turns clear errors", () => {
+    const { state } = bridge();
+    for (const status of ["completed", "interrupted"]) {
+      state.markTurnStarting("t", status);
+      state.handleNotification("error", { threadId: "t", message: "retry", willRetry: true });
+      assert.equal(state.buildSummary("t").error, undefined);
+      assert.equal(state.get("t").status, "inProgress");
+      state.handleNotification("error", { threadId: "t", message: "fatal", willRetry: false });
+      assert.equal(state.buildSummary("t").error, "fatal");
+      state.handleNotification("turn/completed", { threadId: "t", turn: { id: status, status } });
+      assert.equal(state.buildSummary("t").error, undefined);
+    }
+  });
+
+  await t.test("invalid review targets fail before starting or resuming a thread", async (t) => {
+    const svc = bridge();
+    const rpc = t.mock.method(svc, "rpc", async () => ({}));
+    for (const opts of [{ target: "uncommitted" }, { threadId: "t", baseBranch: "main" }, { commitSha: "abc" }]) {
+      await assert.rejects(svc.review({ ...opts, instructions: "check" }), /instructions.*target="custom"/);
+    }
+    await assert.rejects(svc.review({ target: "commit" }), /commitSha/);
+    await assert.rejects(svc.review({ target: "custom", instructions: "  " }), /instructions/);
+    assert.equal(rpc.mock.callCount(), 0);
+  });
+
+  const compact = { action: "compact", threadId: "t" };
+  await t.test("compact refuses active turns, approvals and pending requests", async (t) => {
+    const svc = bridge();
+    const rpc = t.mock.method(svc, "rpc", async () => ({}));
+    const st = svc.state.getOrCreate("t");
+    for (const status of ["inProgress", "waiting_approval", "idle"]) {
+      st.status = status;
+      if (status === "idle") st.pendingRequests.set("1", {});
+      await assert.rejects(svc.control(compact), /无法压缩/);
+    }
+    assert.equal(rpc.mock.callCount(), 0);
+  });
+
+  await t.test("compact resumes first and catches completion before the RPC returns", async () => {
+    const svc = bridge({ defaultWaitSeconds: 1 });
+    const calls = [];
+    svc.rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "thread/resume") return { thread: { cwd: rootDir } };
+      svc.state.handleNotification("turn/completed", { threadId: "t", turn: { id: "new", status: "completed" } });
+      return {};
+    };
+    assert.deepEqual(await svc.control(compact), {
+      ok: true, ...compact, settled: true, status: "completed",
+    });
+    assert.deepEqual(calls, [
+      ["thread/resume", { threadId: "t", excludeTurns: true }],
+      ["thread/compact/start", { threadId: "t" }],
+    ]);
+    assert.equal(svc.state.get("t").cwd, rootDir);
+    assert.equal(svc.state.waiters.size, 0);
+  });
+
+  await t.test("compact ignores stale and unrelated completions and releases waiters on every exit", async () => {
+    const svc = bridge();
+    const { state } = svc;
+    state.handleNotification("turn/completed", { threadId: "t", turn: { id: "old", status: "completed" } });
+    svc.rpc = async (method) => {
+      assert.equal(method, "thread/compact/start");
+      state.handleNotification("turn/completed", { threadId: "other", turn: { id: "x", status: "completed" } });
+    };
+    assert.equal((await svc.control({ ...compact, waitSeconds: 0.01 })).settled, false);
+    assert.equal(state.waiters.size, 0);
+    assert.equal((await svc.control({ ...compact, waitSeconds: 0 })).settled, false);
+    assert.equal(state.waiters.size, 0);
+    svc.rpc = async () => { throw new Error("RPC failed"); };
+    await assert.rejects(svc.control(compact), /RPC failed/);
+    assert.equal(state.waiters.size, 0);
+    svc.rpc = async () => {
+      state.markTurnStarting("t", "new");
+      state.onDisconnect("closed");
+    };
+    const result = await svc.control({ ...compact, waitSeconds: 1 });
+    assert.equal(result.status, "failed");
+    assert.equal(result.settled, false);
+    assert.equal(result.error, "closed");
+    assert.equal(state.waiters.size, 0);
+
+    // 致命 error(willRetry=false) 无 turn/completed 时也必须立刻唤醒 compact 等待器并透出错误
+    state.getOrCreate("t", { loaded: true }).status = "idle";
+    svc.rpc = async () => {
+      state.markTurnStarting("t", "compact-err");
+      state.handleNotification("error", { threadId: "t", message: "compact boom", willRetry: false });
+    };
+    const fatalRes = await svc.control({ ...compact, waitSeconds: 5 });
+    assert.equal(fatalRes.settled, true);
+    assert.equal(fatalRes.status, "failed");
+    assert.equal(fatalRes.error, "compact boom");
+    assert.equal(state.waiters.size, 0);
+  });
+
+  await t.test("sparse quota updates refresh windows without extending the full read TTL", async (t) => {
+    let now = 100_000;
+    t.mock.method(Date, "now", () => now);
+    const svc = bridge({ quotaGuardEnabled: true });
+    let reads = 0;
+    const limits = (usedPercent) => ({ primary: { usedPercent, windowDurationMins: 300 } });
+    svc.rpc = async (method) => {
+      if (method === "account/rateLimits/read") return { rateLimits: limits(10), ordinaryUsageAllowed: ++reads > 1 };
+      if (method === "thread/start") return { thread: { id: "t" } };
+      assert.equal(method, "turn/start");
+      now += 1;
+      return { turn: { id: "a" } };
+    };
+    const quota = () => svc.getQuota({ includeUsageHistory: false });
+    assert.equal((await quota()).ordinaryUsageAllowed, false);
+    now += 14_999;
+    svc.state.handleNotification("account/rateLimits/updated", { rateLimits: limits(25) });
+    const cached = await quota();
+    assert.equal(cached.windows[0].usedPercent, 25);
+    assert.equal(cached.ordinaryUsageAllowed, false);
+    assert.equal(reads, 1);
+    const reply = await svc.chat({ prompt: "test", waitSeconds: 0 });
+    assert.equal(reply.quotaAlert, undefined);
+    assert.equal((await quota()).ordinaryUsageAllowed, true);
+    assert.equal(reads, 2);
+  });
+
+  await t.test("config and service clamp waits to 0..150 seconds", async () => {
+    const store = new ConfigStore(tmpDir);
+    assert.equal(store.save({ defaultWaitSeconds: 600 }).defaultWaitSeconds, 150);
+    assert.equal(store.save({ defaultWaitSeconds: -1 }).defaultWaitSeconds, 0);
+    assert.equal(store.save({ defaultWaitSeconds: null }).defaultWaitSeconds, 120);
+    const svc = bridge();
+    const waits = [];
+    svc.state.waitFor = async (_ids, _mode, seconds) => waits.push(seconds);
+    for (const waitSeconds of [-1, 0, 0.5, 151]) {
+      await svc.control({ action: "wait", threadId: "t", waitSeconds });
+    }
+    assert.deepEqual(waits, [0, 0, 0.5, 150]);
+  });
 });

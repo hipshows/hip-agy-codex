@@ -79,10 +79,9 @@ export function resolveDataDir(argv: string[] = process.argv.slice(2)): string {
   return path.join(os.homedir(), ".codex", "hip-agy-codex");
 }
 
-function clampWaitSeconds(v: unknown, fallback: number): number {
-  const n = typeof v === "number" ? v : Number(v);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(3600, Math.round(n)));
+export function clampWaitSeconds(v: unknown, fallback: number): number {
+  const n = v === null || v === undefined || v === "" ? NaN : typeof v === "number" ? v : Number(v);
+  return Math.max(0, Math.min(150, Number.isFinite(n) ? n : fallback));
 }
 
 function clampPercent(v: unknown, fallback: number): number {
@@ -143,7 +142,7 @@ function normalizeConfig(raw: (Partial<CodexControlConfig> & { autoStopMinRemain
     quotaGuardMode,
     quota5hMinRemainingPercent,
     quotaWeeklyMinRemainingPercent,
-    defaultWaitSeconds: clampWaitSeconds(raw.defaultWaitSeconds, base.defaultWaitSeconds),
+    defaultWaitSeconds: Math.round(clampWaitSeconds(raw.defaultWaitSeconds, base.defaultWaitSeconds)),
     autoUpdate: typeof raw.autoUpdate === "boolean" ? raw.autoUpdate : base.autoUpdate,
     codexBin: typeof raw.codexBin === "string" ? raw.codexBin.trim() : base.codexBin,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : base.updatedAt,

@@ -25,6 +25,7 @@ export interface CompactTokenUsage {
   cached: number;
   output: number;
   total: number;
+  contextTokens?: number;
   contextWindow?: number | null;
 }
 
@@ -53,9 +54,8 @@ export interface ThreadRuntime {
 }
 
 interface Waiter {
-  threadIds: string[];
-  mode: "all" | "any";
-  resolve: () => void;
+  matches: (completedThreadId?: string) => boolean;
+  finish: (settled: boolean) => void;
 }
 
 const MAX_ITEM_TEXT_CHARS = 180_000;
@@ -65,7 +65,7 @@ const VERIFY_HINT = "按源码核验是否存在过度防御、局部视野或�
 function truncateText(text: string, limit: number): { text: string; truncated: boolean } {
   if (text.length <= limit) return { text, truncated: false };
   return {
-    text: `${text.slice(0, limit)}\n...[已截断，原长 ${text.length} 字符；可用 info(action="read") 查看完整记录]`,
+    text: `${text.slice(0, limit)}\n...[已截断，原长 ${text.length} 字符；可用 info(action="read", fullReply=true) 查看完整记录]`,
     truncated: true,
   };
 }
@@ -142,8 +142,8 @@ export class ThreadStateManager {
     return [...this.threads.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  hasActiveWork(): boolean {
-    for (const st of this.threads.values()) {
+  hasActiveWork(thread?: ThreadRuntime): boolean {
+    for (const st of thread ? [thread] : this.threads.values()) {
       if (st.status === "inProgress" || st.status === "waiting_approval" || st.pendingRequests.size > 0) {
         return true;
       }
@@ -201,7 +201,8 @@ export class ThreadStateManager {
       st.pendingRequests.clear();
     }
     this.requestIndex.clear();
-    this.notifyWaiters();
+    // 普通等待可读取断线后的失败状态，压缩等待没有收到完成通知。
+    for (const waiter of this.waiters) waiter.finish(waiter.matches());
   }
 
   private pushAction(st: ThreadRuntime, action: string): void {
@@ -353,11 +354,13 @@ export class ThreadStateManager {
         const usage = params.tokenUsage as Record<string, unknown> | undefined;
         const total = (usage?.total ?? usage?.last) as Record<string, unknown> | undefined;
         if (total && typeof total === "object") {
+          const contextTokens = (usage?.last as Record<string, unknown> | undefined)?.totalTokens;
           st.tokenUsage = {
             input: Number(total.inputTokens ?? 0),
             cached: Number(total.cachedInputTokens ?? 0),
             output: Number(total.outputTokens ?? 0),
             total: Number(total.totalTokens ?? 0),
+            ...(typeof contextTokens === "number" && Number.isFinite(contextTokens) ? { contextTokens } : {}),
             contextWindow: typeof usage?.modelContextWindow === "number" ? usage.modelContextWindow : null,
           };
         }
@@ -377,6 +380,7 @@ export class ThreadStateManager {
           st.lastTurnId = turnId;
         }
         st.activeTurnId = null;
+        if (status !== "failed") st.lastError = null;
         if (status === "interrupted") {
           st.status = "interrupted";
         } else if (status === "failed") {
@@ -397,18 +401,19 @@ export class ThreadStateManager {
             }
           }
         }
-        this.notifyWaiters();
+        this.notifyWaiters(threadId);
         break;
       }
 
       case "error": {
+        if (params.willRetry !== false) break;
         const err = params.error as Record<string, unknown> | undefined;
         const msg = asString(err?.message) ?? asString(params.message);
         if (msg) st.lastError = msg;
-        if (params.willRetry === false && st.status === "inProgress") {
+        if (st.status === "inProgress") {
           st.status = "failed";
           st.activeTurnId = null;
-          this.notifyWaiters();
+          this.notifyWaiters(threadId);
         }
         break;
       }
@@ -616,40 +621,38 @@ export class ThreadStateManager {
       : threadIds.every((id) => this.isSettled(id));
   }
 
-  private notifyWaiters(): void {
-    for (const w of [...this.waiters]) {
-      if (this.matchesWait(w.threadIds, w.mode)) {
-        this.waiters.delete(w);
-        w.resolve();
-      }
+  private notifyWaiters(completedThreadId?: string): void {
+    for (const waiter of this.waiters) {
+      if (waiter.matches(completedThreadId)) waiter.finish(true);
     }
   }
 
-  async waitFor(threadIds: string[], mode: "all" | "any", waitSeconds: number): Promise<boolean> {
-    if (this.matchesWait(threadIds, mode)) return true;
-    if (waitSeconds <= 0) return false;
-
-    return new Promise<boolean>((resolve) => {
-      let done = false;
-      const waiter: Waiter = {
-        threadIds,
-        mode,
-        resolve: () => {
-          if (done) return;
-          done = true;
+  private registerWaiter(matches: Waiter["matches"], waitSeconds: number) {
+    let waiter: Waiter;
+    const promise = new Promise<boolean>((resolve) => {
+      waiter = {
+        matches,
+        finish: (settled) => {
           clearTimeout(timer);
-          resolve(true);
+          this.waiters.delete(waiter);
+          resolve(settled);
         },
       };
-      const timer = setTimeout(() => {
-        if (done) return;
-        done = true;
-        this.waiters.delete(waiter);
-        resolve(false);
-      }, waitSeconds * 1000);
-
+      const timer = setTimeout(() => waiter.finish(false), waitSeconds * 1000);
       this.waiters.add(waiter);
     });
+    return { promise, cancel: () => waiter.finish(false) };
+  }
+
+  waitForNextCompletion(threadId: string, waitSeconds: number) {
+    return this.registerWaiter((completedThreadId) => completedThreadId === threadId, waitSeconds);
+  }
+
+  async waitFor(threadIds: string[], mode: "all" | "any", waitSeconds: number): Promise<boolean> {
+    const matches = () => this.matchesWait(threadIds, mode);
+    if (matches()) return true;
+    if (waitSeconds <= 0) return false;
+    return this.registerWaiter(matches, waitSeconds).promise;
   }
 
   getSessionTokenTotals(): { input: number; cached: number; output: number; total: number } {
