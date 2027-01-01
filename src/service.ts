@@ -295,6 +295,7 @@ export class CodexBridgeService {
     status: string;
     turns: number;
     totalTokens: number;
+    totalDurationMs: number;
     avgTtftMs: number | null;
     cacheRate: number | null;
     avgTokPerSec: number | null;
@@ -1396,7 +1397,11 @@ export class CodexBridgeService {
     });
   }
 
-  private buildKnownProjects(fullUsage: UsageLedgerSummary, remoteThreads: Record<string, unknown>[] = []) {
+  private buildKnownProjects(
+    fullUsage: UsageLedgerSummary,
+    remoteThreads: Record<string, unknown>[] = [],
+    pluginOnly = false
+  ) {
     const groups = new Map<string, { name: string; paths: Map<string, string> }>();
     const add = (proj: string, cwd?: string) => {
       if (!proj || proj === "未命名工作区") return;
@@ -1416,15 +1421,17 @@ export class CodexBridgeService {
     for (const st of this.state.listTracked()) {
       if (st.cwd) add(extractProjectName(st.cwd), st.cwd);
     }
-    for (const prev of this.cachedRemoteThreads ?? []) {
-      add(prev.project, prev.cwd);
-    }
     for (const t of fullUsage.byThread) {
       add(t.project, t.cwd);
     }
-    for (const row of remoteThreads) {
-      const cwd = asStr(row.cwd);
-      if (cwd) add(extractProjectName(cwd), cwd);
+    if (!pluginOnly) {
+      for (const prev of this.cachedRemoteThreads ?? []) {
+        add(prev.project, prev.cwd);
+      }
+      for (const row of remoteThreads) {
+        const cwd = asStr(row.cwd);
+        if (cwd) add(extractProjectName(cwd), cwd);
+      }
     }
     const projects: string[] = [];
     const projectOptions: Array<{ key: string; label: string; cwd?: string }> = [];
@@ -1465,11 +1472,18 @@ export class CodexBridgeService {
   }
 
   private monitorUsage(opts?: {
-    threadId?: string; project?: string; cwd?: string; currentOnly?: boolean; model?: string; limit?: number;
+    threadId?: string;
+    project?: string;
+    cwd?: string;
+    currentOnly?: boolean;
+    model?: string;
+    sinceTs?: number;
+    limit?: number;
   }) {
     const scope = this.resolveMonitorFilter(opts);
     const { filterProject, filterCwd } = scope;
-    const scoped = filterProject || filterCwd || opts?.threadId || opts?.model;
+    const hasSince = typeof opts?.sinceTs === "number" && Number.isFinite(opts.sinceTs) && opts.sinceTs > 0;
+    const scoped = Boolean(filterProject || filterCwd || opts?.threadId || opts?.model || hasSince);
     const fullUsage = this.ledger.summarize({ limit: scoped ? 1 : opts?.limit });
     const usage = scoped
       ? this.ledger.summarize({
@@ -1477,6 +1491,7 @@ export class CodexBridgeService {
           project: filterProject ?? undefined,
           cwd: filterCwd ?? undefined,
           model: opts?.model,
+          sinceTs: hasSince ? opts?.sinceTs : undefined,
           limit: opts?.limit,
         })
       : fullUsage;
@@ -1489,6 +1504,9 @@ export class CodexBridgeService {
     cwd?: string;
     currentOnly?: boolean;
     model?: string;
+    sinceTs?: number;
+    activeThreadsOnly?: boolean;
+    pluginOnly?: boolean;
     limit?: number;
   }): Promise<{
     currentProject: string;
@@ -1498,6 +1516,7 @@ export class CodexBridgeService {
     projects: string[];
     projectOptions: Array<{ key: string; label: string; cwd?: string }>;
     connected: boolean;
+    pluginOnly?: boolean;
     usage: UsageLedgerSummary;
     loadedCount: number;
     activeCount: number;
@@ -1521,6 +1540,7 @@ export class CodexBridgeService {
   }> {
     const { resolved, filterProject, filterCwd, fullUsage, usage } = this.monitorUsage(opts);
     const statsByThread = new Map(fullUsage.byThread.map((t) => [t.threadId, t]));
+    const scopedStatsByThread = new Map(usage.byThread.map((t) => [t.threadId, t]));
 
     const loadedSet = new Set<string>();
     let listSucceeded = false;
@@ -1528,19 +1548,90 @@ export class CodexBridgeService {
     let discoveredRemote: Array<Record<string, unknown>> = [];
 
     if (this.client.isRunning()) {
-      const fetchList = async (cwdParam?: string | null) => {
-        const res = await this.rpc<{ data?: Array<Record<string, unknown>> }>("thread/list", {
-          limit: cwdParam ? 20 : 25,
+      const pluginCandidateIds = new Set<string>(scopedStatsByThread.keys());
+      for (const st of this.state.listTracked()) {
+        if (st.loaded || this.state.hasActiveWork(st)) pluginCandidateIds.add(st.threadId);
+      }
+
+      const fetchPage = async (
+        cwdParam?: string | null,
+        cursor?: string | null,
+        extra?: { limit?: number; includedThreadIds?: string[] }
+      ) => {
+        const res = await this.rpc<{ data?: Array<Record<string, unknown>>; nextCursor?: string | null }>("thread/list", {
+          limit: extra?.limit ?? (cwdParam ? 20 : 25),
           ...(cwdParam ? { cwd: cwdParam } : {}),
+          ...(cursor ? { cursor } : {}),
+          ...(extra?.includedThreadIds?.length ? { includedThreadIds: extra.includedThreadIds } : {}),
           archived: false,
           sortKey: "updated_at",
         }).catch(() => null);
-        return res?.data ?? null;
+        if (!res || !Array.isArray(res.data)) return null;
+        return { data: res.data, nextCursor: typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : null };
+      };
+
+      const fetchPagedForScope = async (cwdParam?: string | null) => {
+        const first = await fetchPage(cwdParam, null);
+        if (!first) return null;
+        const rows = [...first.data];
+        if (!opts?.pluginOnly || pluginCandidateIds.size === 0 || !first.nextCursor) {
+          return rows;
+        }
+        const seenIds = new Set<string>();
+        const matched = new Set<string>();
+        const targetCount = Math.min(25, pluginCandidateIds.size);
+        const addRows = (batch: Array<Record<string, unknown>>) => {
+          for (const r of batch) {
+            const id = asStr(r.id);
+            if (!id || seenIds.has(id)) continue;
+            seenIds.add(id);
+            rows.push(r);
+            if (pluginCandidateIds.has(id)) matched.add(id);
+          }
+        };
+        for (const r of first.data) {
+          const id = asStr(r.id);
+          if (id) {
+            seenIds.add(id);
+            if (pluginCandidateIds.has(id)) matched.add(id);
+          }
+        }
+        if (matched.size >= targetCount) return rows;
+
+        // 优先用索引字段 includedThreadIds 按 100 分批直查剩余候选插件会话（穿透任意数量原生会话）
+        const missing = [...pluginCandidateIds].filter((id) => !matched.has(id));
+        let directSupported = false;
+        for (let i = 0; i < missing.length && matched.size < targetCount; i += 100) {
+          const chunk = missing.slice(i, i + 100);
+          const direct = await fetchPage(cwdParam, null, { limit: chunk.length, includedThreadIds: chunk });
+          if (!direct) {
+            directSupported = false;
+            break;
+          }
+          directSupported = true;
+          addRows(direct.data);
+          // 若服务端不支持 includedThreadIds 而忽略它并返回下一页游标，退回 cursor 翻页
+          if (direct.nextCursor) {
+            directSupported = false;
+            break;
+          }
+        }
+        if (directSupported || matched.size >= targetCount) return rows;
+
+        // 兼容不支持 includedThreadIds 的旧版或测试桩：按 nextCursor 翻页补齐
+        let cursor: string | null = first.nextCursor;
+        for (let page = 1; page < 10 && cursor && matched.size < targetCount; page++) {
+          const next = await fetchPage(cwdParam, cursor, { limit: 50 });
+          if (!next) break;
+          addRows(next.data);
+          cursor = next.nextCursor;
+        }
+        return rows;
       };
 
       const [loadedRes, listRows] = await Promise.all([
         this.rpc<{ data?: unknown[] }>("thread/loaded/list", {}).catch(() => ({ data: [] })),
-        fetchList(filterCwd),
+        fetchPagedForScope(filterCwd),
       ]);
       if (Array.isArray(loadedRes.data)) {
         for (const id of loadedRes.data) {
@@ -1552,7 +1643,7 @@ export class CodexBridgeService {
       discoveredRemote = remoteThreads;
       // Windows 盘符大小写差异或仅按项目名筛选时，回退拉取再本地精确匹配
       if (listSucceeded && filterCwd && remoteThreads.length === 0 && process.platform === "win32") {
-        const broader = await fetchList(null);
+        const broader = await fetchPagedForScope(null);
         if (broader === null) {
           listSucceeded = false;
         } else {
@@ -1578,6 +1669,7 @@ export class CodexBridgeService {
         status: string;
         turns: number;
         totalTokens: number;
+        totalDurationMs: number;
         avgTtftMs: number | null;
         cacheRate: number | null;
         avgTokPerSec: number | null;
@@ -1614,6 +1706,7 @@ export class CodexBridgeService {
         status: rawStatus,
         turns: stat?.turns ?? 0,
         totalTokens: stat?.totalTokens ?? st?.tokenUsage?.total ?? 0,
+        totalDurationMs: stat?.totalDurationMs ?? 0,
         avgTtftMs: stat?.avgTtftMs ?? null,
         cacheRate: stat?.cacheRate ?? (st?.tokenUsage && st.tokenUsage.input > 0 ? Math.round((st.tokenUsage.cached / st.tokenUsage.input) * 1000) / 10 : null),
         avgTokPerSec: stat?.avgTokPerSec ?? null,
@@ -1642,6 +1735,7 @@ export class CodexBridgeService {
         status: st.status,
         turns: stat?.turns ?? 0,
         totalTokens: stat?.totalTokens ?? st.tokenUsage?.total ?? 0,
+        totalDurationMs: stat?.totalDurationMs ?? 0,
         avgTtftMs: stat?.avgTtftMs ?? null,
         cacheRate: stat?.cacheRate ?? (st.tokenUsage && st.tokenUsage.input > 0 ? Math.round((st.tokenUsage.cached / st.tokenUsage.input) * 1000) / 10 : null),
         avgTokPerSec: stat?.avgTokPerSec ?? null,
@@ -1669,6 +1763,7 @@ export class CodexBridgeService {
         status: "idle",
         turns: stat?.turns ?? 0,
         totalTokens: stat?.totalTokens ?? 0,
+        totalDurationMs: stat?.totalDurationMs ?? 0,
         avgTtftMs: stat?.avgTtftMs ?? null,
         cacheRate: stat?.cacheRate ?? null,
         avgTokPerSec: stat?.avgTokPerSec ?? null,
@@ -1681,36 +1776,95 @@ export class CodexBridgeService {
       if (a.loaded !== b.loaded) return a.loaded ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     });
-    const threads = allSorted.slice(0, 25);
+    const allTop = allSorted.slice(0, 25);
 
+    const filteredSorted = opts?.pluginOnly
+      ? allSorted
+          .filter((t) => {
+            if (scopedStatsByThread.has(t.threadId)) return true;
+            const st = this.state.get(t.threadId);
+            return Boolean(st && (st.loaded || this.state.hasActiveWork(st)));
+          })
+          .map((t) => {
+            const stat = scopedStatsByThread.get(t.threadId);
+            if (!stat) {
+              return { ...t, turns: 0, totalTokens: 0, totalDurationMs: 0, avgTtftMs: null, cacheRate: null, avgTokPerSec: null };
+            }
+            return {
+              ...t,
+              turns: stat.turns,
+              totalTokens: stat.totalTokens,
+              totalDurationMs: stat.totalDurationMs,
+              avgTtftMs: stat.avgTtftMs,
+              cacheRate: stat.cacheRate,
+              avgTokPerSec: stat.avgTokPerSec,
+            };
+          })
+      : allSorted;
+    const threads = filteredSorted.slice(0, 25);
+
+    // 刷新远端线程缓存时同时保留已命中的插件会话与前 25 条远端会话，避免 Fast 快照丢失排在 25 条之后的插件会话
     if (listSucceeded && !filterProject && !filterCwd) {
-      this.cachedRemoteThreads = threads;
+      const cacheMap = new Map(threads.map((t) => [t.threadId, t]));
+      for (const t of allTop) {
+        if (!cacheMap.has(t.threadId)) cacheMap.set(t.threadId, t);
+      }
+      this.cachedRemoteThreads = [...cacheMap.values()].slice(0, 40);
     } else if (listSucceeded) {
       const otherScopes = (this.cachedRemoteThreads ?? []).filter((t) => !matchesScope(t, filterProject, filterCwd));
-      const mergedCache = new Map(otherScopes.map((t) => [t.threadId, t]));
-      for (const t of threads) mergedCache.set(t.threadId, t);
-      this.cachedRemoteThreads = [...mergedCache.values()]
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, 40);
+      const priority = new Map(threads.map((t) => [t.threadId, t]));
+      const restMap = new Map<string, (typeof allTop)[number]>();
+      for (const t of [...otherScopes, ...allTop]) {
+        if (!priority.has(t.threadId) && !restMap.has(t.threadId)) restMap.set(t.threadId, t);
+      }
+      const restSorted = [...restMap.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+      this.cachedRemoteThreads = [...priority.values(), ...restSorted].slice(0, 40);
     }
+    const effectiveUsage = opts?.activeThreadsOnly
+      ? {
+          ...usage,
+          recent:
+            threads.length > 0
+              ? this.ledger.recentFiltered({
+                  threadId: opts.threadId,
+                  threadIds: new Set(threads.map((t) => t.threadId)),
+                  project: filterProject ?? undefined,
+                  cwd: filterCwd ?? undefined,
+                  model: opts.model,
+                  sinceTs: opts.sinceTs,
+                  limit: opts.limit ?? 200,
+                })
+              : [],
+        }
+      : usage;
 
     return {
       currentProject: resolved.project || "",
       activeProject: filterProject,
       projectScopeSource: resolved.source,
       currentCwd: resolved.cwd,
-      ...this.buildKnownProjects(fullUsage, discoveredRemote),
+      ...this.buildKnownProjects(fullUsage, discoveredRemote, Boolean(opts?.pluginOnly)),
       connected: this.client.isRunning(),
-      usage,
-      loadedCount: allSorted.filter((t) => t.loaded).length,
-      activeCount: allSorted.filter((t) => t.active).length,
+      ...(opts?.pluginOnly ? { pluginOnly: true } : {}),
+      usage: effectiveUsage,
+      loadedCount: filteredSorted.filter((t) => t.loaded).length,
+      activeCount: filteredSorted.filter((t) => t.active).length,
       threads,
     };
   }
 
-  getMonitorStateFast(opts?: { limit?: number; project?: string; cwd?: string; currentOnly?: boolean }) {
+  getMonitorStateFast(opts?: {
+    limit?: number;
+    project?: string;
+    cwd?: string;
+    currentOnly?: boolean;
+    sinceTs?: number;
+    activeThreadsOnly?: boolean;
+    pluginOnly?: boolean;
+  }) {
     const { resolved, filterProject, filterCwd, fullUsage, usage } = this.monitorUsage({ ...opts, limit: opts?.limit ?? 200 });
     const statsByThread = new Map(fullUsage.byThread.map((t) => [t.threadId, t]));
+    const scopedStatsByThread = new Map(usage.byThread.map((t) => [t.threadId, t]));
     const merged = new Map<
       string,
       {
@@ -1725,6 +1879,7 @@ export class CodexBridgeService {
         status: string;
         turns: number;
         totalTokens: number;
+        totalDurationMs: number;
         avgTtftMs: number | null;
         cacheRate: number | null;
         avgTokPerSec: number | null;
@@ -1743,11 +1898,12 @@ export class CodexBridgeService {
         loaded: st ? st.loaded : prev.loaded,
         active: st ? this.state.hasActiveWork(st) : false,
         status: st?.status || prev.status,
-        turns: stat?.turns ?? prev.turns,
-        totalTokens: stat?.totalTokens ?? prev.totalTokens,
-        avgTtftMs: stat?.avgTtftMs ?? prev.avgTtftMs ?? null,
-        cacheRate: stat?.cacheRate ?? prev.cacheRate,
-        avgTokPerSec: stat?.avgTokPerSec ?? prev.avgTokPerSec,
+        turns: stat?.turns ?? 0,
+        totalTokens: stat?.totalTokens ?? st?.tokenUsage?.total ?? 0,
+        totalDurationMs: stat?.totalDurationMs ?? 0,
+        avgTtftMs: stat?.avgTtftMs ?? null,
+        cacheRate: stat?.cacheRate ?? null,
+        avgTokPerSec: stat?.avgTokPerSec ?? null,
         updatedAt: Math.max(prev.updatedAt, st?.updatedAt ?? 0, stat?.lastTs ?? 0),
       });
     }
@@ -1771,6 +1927,7 @@ export class CodexBridgeService {
         status: st.status,
         turns: stat?.turns ?? 0,
         totalTokens: stat?.totalTokens ?? st.tokenUsage?.total ?? 0,
+        totalDurationMs: stat?.totalDurationMs ?? 0,
         avgTtftMs: stat?.avgTtftMs ?? null,
         cacheRate: stat?.cacheRate ?? null,
         avgTokPerSec: stat?.avgTokPerSec ?? null,
@@ -1783,18 +1940,57 @@ export class CodexBridgeService {
       if (a.loaded !== b.loaded) return a.loaded ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     });
-    const threads = allSorted.slice(0, 25);
+    const filteredSorted = opts?.pluginOnly
+      ? allSorted
+          .filter((t) => {
+            if (scopedStatsByThread.has(t.threadId)) return true;
+            const st = this.state.get(t.threadId);
+            return Boolean(st && (st.loaded || this.state.hasActiveWork(st)));
+          })
+          .map((t) => {
+            const stat = scopedStatsByThread.get(t.threadId);
+            if (!stat) {
+              return { ...t, turns: 0, totalTokens: 0, totalDurationMs: 0, avgTtftMs: null, cacheRate: null, avgTokPerSec: null };
+            }
+            return {
+              ...t,
+              turns: stat.turns,
+              totalTokens: stat.totalTokens,
+              totalDurationMs: stat.totalDurationMs,
+              avgTtftMs: stat.avgTtftMs,
+              cacheRate: stat.cacheRate,
+              avgTokPerSec: stat.avgTokPerSec,
+            };
+          })
+      : allSorted;
+    const threads = filteredSorted.slice(0, 25);
+    const effectiveUsage = opts?.activeThreadsOnly
+      ? {
+          ...usage,
+          recent:
+            threads.length > 0
+              ? this.ledger.recentFiltered({
+                  threadIds: new Set(threads.map((t) => t.threadId)),
+                  project: filterProject ?? undefined,
+                  cwd: filterCwd ?? undefined,
+                  sinceTs: opts.sinceTs,
+                  limit: opts.limit ?? 200,
+                })
+              : [],
+        }
+      : usage;
 
     return {
       currentProject: resolved.project || "",
       activeProject: filterProject,
       projectScopeSource: resolved.source,
       currentCwd: resolved.cwd,
-      ...this.buildKnownProjects(fullUsage),
+      ...this.buildKnownProjects(fullUsage, [], Boolean(opts?.pluginOnly)),
       connected: this.client.isRunning(),
-      usage,
-      loadedCount: allSorted.filter((t) => t.loaded).length,
-      activeCount: allSorted.filter((t) => t.active).length,
+      ...(opts?.pluginOnly ? { pluginOnly: true } : {}),
+      usage: effectiveUsage,
+      loadedCount: filteredSorted.filter((t) => t.loaded).length,
+      activeCount: filteredSorted.filter((t) => t.active).length,
       threads,
     };
   }

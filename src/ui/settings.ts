@@ -106,6 +106,7 @@ interface TurnMetricRecord {
 
 interface ModelUsageStat {
   model: string;
+  effort?: string;
   turns: number;
   inputTokens: number;
   cachedTokens: number;
@@ -145,6 +146,7 @@ interface MonitorThreadItem {
   status: string;
   turns: number;
   totalTokens: number;
+  totalDurationMs?: number;
   avgTtftMs: number | null;
   cacheRate: number | null;
   avgTokPerSec: number | null;
@@ -165,6 +167,7 @@ interface MonitorState {
   projectScopeSource?: "roots" | "recent" | "cwd" | "ledger" | "none";
   projects?: string[];
   connected?: boolean;
+  pluginOnly?: boolean;
   quota?: QuotaSnapshot | null;
   usage: {
     totals: {
@@ -218,6 +221,8 @@ interface DropdownOption {
 
 const EYE_OPEN_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
 const EYE_OFF_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+const COPY_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+const CHECK_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 
 class FlexokiDropdown {
   private root: HTMLElement;
@@ -452,12 +457,16 @@ const elUsageFlash = $<HTMLSpanElement>("usageFlash");
 const elUsageTotalLine = $<HTMLDivElement>("usageTotalLine");
 const elUsageModelsWrap = $<HTMLDivElement>("usageModelsWrap");
 const elUsageThreadsList = $<HTMLDivElement>("usageThreadsList");
+const btnClearUsage = $<HTMLButtonElement>("btnClearUsage");
+const usageRangeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-urange]"));
 
-// 全局会话右键菜单
+// 全局会话右键菜单与调用详情浮卡
 const elCtxMenu = $<HTMLDivElement>("threadCtxMenu");
+const btnCtxCopyId = $<HTMLButtonElement>("ctxCopyId");
 const btnCtxClose = $<HTMLButtonElement>("ctxClose");
 const btnCtxArchive = $<HTMLButtonElement>("ctxArchive");
 const btnCtxDelete = $<HTMLButtonElement>("ctxDelete");
+const elTurnPopover = $<HTMLDivElement>("turnPopover");
 
 const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab-btn"));
 const tabPanels = Array.from(document.querySelectorAll<HTMLDivElement>(".tab-panel"));
@@ -481,8 +490,19 @@ let liveCodexCfg: CodexLiveConfig | null = null;
 let lastQuota: QuotaSnapshot | null = null;
 let lastMonitor: MonitorState | null = null;
 let selectedPaneThreadId: string | null = null;
+let expandedTurnKey: string | null = null;
+let turnHoverTimer: ReturnType<typeof setTimeout> | null = null;
+let popoverAnchorEl: HTMLElement | null = null;
+let pendingPopoverAnchor: HTMLElement | null = null;
+let popoverPointerX = 0;
 let paneProjectFilter: ProjectOption | "__all__" | null = null;
 let paneScopeSeq = 0;
+let activeUsageRange: "today" | "7d" | "30d" | "all" = "today";
+let usageRangeSeq = 0;
+let monitorReqSeq = 0;
+let lastAppliedMonitorSeq = 0;
+let clearUsageArmed = false;
+let clearUsageTimer: ReturnType<typeof setTimeout> | null = null;
 let ctxTargetThread: MonitorThreadItem | null = null;
 let ctxTargetRowEl: HTMLElement | null = null;
 let ctxDeleteArmed = false;
@@ -718,6 +738,11 @@ function switchPaneTab(tab: "main" | "quick") {
   FlexokiDropdown.closeAll();
   closeThreadCtxMenu();
   closeScopeMenu();
+  hideTurnPopover();
+  if (expandedTurnKey !== null) {
+    expandedTurnKey = null;
+    if (lastMonitor) renderPaneTurns(normalizePaneMonitorScope(lastMonitor));
+  }
   for (const b of paneTabButtons) b.classList.toggle("active", b.dataset.panetab === tab);
   for (const p of paneTabPanels) p.classList.toggle("active", p.id === `panepanel-${tab}`);
   if (tab === "main") {
@@ -741,6 +766,7 @@ for (const btn of paneTabButtons) {
 
 btnPaneClearFilter.addEventListener("click", () => {
   selectedPaneThreadId = null;
+  expandedTurnKey = null;
   syncPaneThreadSelectionUI();
   if (lastMonitor) {
     const norm = normalizePaneMonitorScope(lastMonitor);
@@ -872,12 +898,111 @@ elPaneSplitter.addEventListener("keydown", (e) => {
 for (const btn of tabButtons) {
   btn.addEventListener("click", () => {
     FlexokiDropdown.closeAll();
+    resetClearUsageArm();
     activeMainTab = btn.dataset.tab || "general";
     syncMainTabPanels();
     if (activeMainTab === "usage") {
       void refreshMonitorOnly();
     }
   });
+}
+
+function getUsageSinceTs(): number | undefined {
+  if (activeUsageRange === "today") {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  if (activeUsageRange === "7d") return Date.now() - 7 * 86_400_000;
+  if (activeUsageRange === "30d") return Date.now() - 30 * 86_400_000;
+  return undefined;
+}
+
+function getGlobalMonitorArgs() {
+  const sinceTs = getUsageSinceTs();
+  return {
+    pluginOnly: true,
+    ...(sinceTs ? { sinceTs } : {}),
+  };
+}
+
+function resetClearUsageArm() {
+  clearUsageArmed = false;
+  if (clearUsageTimer !== null) {
+    clearTimeout(clearUsageTimer);
+    clearUsageTimer = null;
+  }
+  btnClearUsage.textContent = "清空记录";
+  btnClearUsage.classList.remove("confirm");
+}
+
+function canApplyMonitorSeq(reqSeq: number): boolean {
+  if (reqSeq < lastAppliedMonitorSeq) return false;
+  lastAppliedMonitorSeq = reqSeq;
+  return true;
+}
+
+for (const btn of usageRangeButtons) {
+  btn.addEventListener("click", () => {
+    const r = btn.dataset.urange;
+    if (r !== "today" && r !== "7d" && r !== "30d" && r !== "all") return;
+    resetClearUsageArm();
+    if (r === activeUsageRange) return;
+    const prevRange = activeUsageRange;
+    activeUsageRange = r;
+    const mySeq = ++usageRangeSeq;
+    setSegmented(usageRangeButtons, "urange", activeUsageRange);
+    void refreshMonitorOnly().then((ok) => {
+      if (!ok && usageRangeSeq === mySeq) {
+        activeUsageRange = prevRange;
+        setSegmented(usageRangeButtons, "urange", activeUsageRange);
+      }
+    });
+  });
+}
+
+btnClearUsage.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (!clearUsageArmed) {
+    clearUsageArmed = true;
+    btnClearUsage.textContent = "确认清空？";
+    btnClearUsage.classList.add("confirm");
+    if (clearUsageTimer !== null) clearTimeout(clearUsageTimer);
+    clearUsageTimer = setTimeout(resetClearUsageArm, 4000);
+    return;
+  }
+  resetClearUsageArm();
+  void clearUsageLedger();
+});
+
+async function clearUsageLedger() {
+  btnClearUsage.disabled = true;
+  const reqUsageSeq = ++usageRangeSeq;
+  const monSeq = ++monitorReqSeq;
+  try {
+    const res = await app.callServerTool({
+      name: "app_clear_usage",
+      arguments: getGlobalMonitorArgs(),
+    });
+    const sc = res.structuredContent as { ok?: boolean; cleared?: number; monitor?: MonitorState } | undefined;
+    if (res.isError || !sc?.ok) {
+      showFlash(elUsageFlash, "清空失败", true);
+      return;
+    }
+    threadRecentOverrides.clear();
+    threadTurnsSeq += 1;
+    if (reqUsageSeq === usageRangeSeq && sc.monitor && canApplyMonitorSeq(monSeq)) {
+      renderMonitor(sc.monitor);
+    } else if (reqUsageSeq === usageRangeSeq) {
+      await refreshMonitorOnly();
+    }
+    const n = typeof sc.cleared === "number" ? sc.cleared : 0;
+    showFlash(elUsageFlash, n > 0 ? `已清空 ${n} 条记录` : "暂无可清空记录");
+  } catch {
+    showFlash(elUsageFlash, "清空失败", true);
+  } finally {
+    btnClearUsage.disabled = false;
+  }
 }
 
 function formatTokens(n?: number | null): string {
@@ -899,11 +1024,13 @@ function closeScopeMenu() {
 }
 
 function getPaneScopeArgs() {
-  if (paneProjectFilter === "__all__") return { project: "__all__" };
+  if (paneProjectFilter === "__all__") return { project: "__all__", pluginOnly: true };
   if (paneProjectFilter) {
-    return paneProjectFilter.cwd ? { cwd: paneProjectFilter.cwd } : { project: paneProjectFilter.key };
+    return paneProjectFilter.cwd
+      ? { cwd: paneProjectFilter.cwd, pluginOnly: true }
+      : { project: paneProjectFilter.key, pluginOnly: true };
   }
-  return { currentOnly: true };
+  return { currentOnly: true, pluginOnly: true };
 }
 
 function normPathForCompare(p?: string | null): string {
@@ -924,6 +1051,7 @@ function getMonitorProjectOptions(mon: MonitorState | null | undefined): Project
 
 function openScopeMenu() {
   closeThreadCtxMenu();
+  hideTurnPopover();
   FlexokiDropdown.closeAll();
   if (elPaneScopeMenu.classList.contains("open")) {
     closeScopeMenu();
@@ -949,6 +1077,7 @@ function openScopeMenu() {
         paneScopeSeq++;
         paneProjectFilter = val;
         selectedPaneThreadId = null;
+        expandedTurnKey = null;
         threadRecentOverrides.clear();
         void refreshMonitorOnly();
       }
@@ -1003,6 +1132,7 @@ function closeThreadCtxMenu() {
 
 function openThreadCtxMenu(t: MonitorThreadItem, clientX: number, clientY: number, rowEl?: HTMLElement) {
   closeThreadCtxMenu();
+  hideTurnPopover();
   FlexokiDropdown.closeAll();
   window.focus();
   ctxTargetThread = t;
@@ -1027,6 +1157,7 @@ document.addEventListener("pointerdown", (e) => {
   const target = e.target as Node;
   if (!elCtxMenu.contains(target)) closeThreadCtxMenu();
   if (!elPaneScopeMenu.contains(target) && !btnPaneScope.contains(target)) closeScopeMenu();
+  if (clearUsageArmed && !btnClearUsage.contains(target)) resetClearUsageArm();
 });
 document.addEventListener("contextmenu", (e) => {
   const target = e.target as HTMLElement | null;
@@ -1038,16 +1169,21 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeThreadCtxMenu();
     closeScopeMenu();
+    hideTurnPopover();
+    resetClearUsageArm();
   }
 });
 window.addEventListener("blur", () => {
   closeThreadCtxMenu();
   closeScopeMenu();
+  hideTurnPopover();
+  resetClearUsageArm();
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     closeThreadCtxMenu();
     closeScopeMenu();
+    hideTurnPopover();
     stopPaneAutoRefresh();
   } else if (surfaceMode === "pane" && activePaneTab === "main") {
     schedulePaneAutoRefresh();
@@ -1056,9 +1192,80 @@ document.addEventListener("visibilitychange", () => {
     }
   }
 });
-elPaneThreadsScroll.addEventListener("scroll", closeThreadCtxMenu);
-elPaneTurnsScroll.addEventListener("scroll", closeThreadCtxMenu);
-window.addEventListener("scroll", closeThreadCtxMenu, true);
+elPaneThreadsScroll.addEventListener("scroll", () => {
+  closeThreadCtxMenu();
+  hideTurnPopover();
+});
+elPaneTurnsScroll.addEventListener("scroll", () => {
+  closeThreadCtxMenu();
+  hideTurnPopover();
+});
+window.addEventListener("scroll", () => {
+  closeThreadCtxMenu();
+  hideTurnPopover();
+}, true);
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* 沙盒 iframe 禁用 Clipboard API 时回退 execCommand */
+  }
+  let ta: HTMLTextAreaElement | null = null;
+  try {
+    ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    ta?.remove();
+  }
+}
+
+async function copyThreadIdWithFeedback(threadId: string, btn?: HTMLElement) {
+  const ok = await copyTextToClipboard(threadId);
+  const flashEl = surfaceMode === "pane" ? elPaneFlash : elUsageFlash;
+  if (!ok) {
+    showFlash(flashEl, "复制失败", true);
+    return;
+  }
+  showFlash(flashEl, "已复制 ID");
+  if (btn) {
+    if (btn.classList.contains("copy-id-btn")) {
+      btn.classList.add("copied");
+      btn.innerHTML = CHECK_SVG;
+      setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.innerHTML = COPY_SVG;
+      }, 1200);
+    } else if (btn.classList.contains("td-copy-btn")) {
+      btn.classList.add("copied");
+      btn.textContent = "已复制";
+      setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.textContent = "复制 ID";
+      }, 1200);
+    }
+  }
+}
+
+btnCtxCopyId.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const t = ctxTargetThread;
+  closeThreadCtxMenu();
+  if (t) void copyThreadIdWithFeedback(t.threadId);
+});
 
 btnCtxClose.addEventListener("click", (e) => {
   e.stopPropagation();
@@ -1080,7 +1287,7 @@ btnCtxDelete.addEventListener("click", (e) => {
   if (!t) return;
   if (!ctxDeleteArmed) {
     ctxDeleteArmed = true;
-    btnCtxDelete.textContent = "确认永久删除（含分支）";
+    btnCtxDelete.textContent = "确认永久删除";
     btnCtxDelete.classList.add("confirm");
     return;
   }
@@ -1163,6 +1370,21 @@ function formatSec(ms: number | null): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+function formatDuration(ms?: number | null): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "-";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 10) return `${totalSec.toFixed(1)}s`;
+  const sec = Math.round(totalSec);
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m${remSec}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return remMin > 0 ? `${hrs}h${remMin}m` : `${hrs}h`;
+}
+
 function formatShortEffort(effort?: string | null): string {
   if (!effort) return "";
   if (effort === "medium") return "med";
@@ -1187,7 +1409,6 @@ function buildThreadRow(
 
   const main = document.createElement("div");
   main.className = "thread-main";
-  main.title = `${t.cwd || t.project}\nID: ${t.threadId}（右键管理会话）`;
 
   const top = document.createElement("div");
   top.className = "thread-top";
@@ -1214,8 +1435,9 @@ function buildThreadRow(
   sub.className = "thread-sub";
   const subParts: string[] = [];
   if (!opts.inPane && t.project && t.title && t.title !== t.project) subParts.push(t.project);
-  if (t.model) subParts.push(t.effort ? `${t.model} (${t.effort})` : t.model);
-  else if (t.effort) subParts.push(t.effort);
+  const effShort = formatShortEffort(t.effort);
+  if (t.model) subParts.push(effShort ? `${t.model} ${effShort}` : t.model);
+  else if (effShort) subParts.push(effShort);
   if (t.turns > 0) subParts.push(`${t.turns}轮`);
   const tokStr = formatTokens(t.totalTokens);
   if (tokStr) subParts.push(tokStr);
@@ -1226,20 +1448,336 @@ function buildThreadRow(
 
   main.append(top, sub);
 
+  attachHoverPopover(
+    main,
+    () => !elCtxMenu.classList.contains("open"),
+    () => populateThreadPopover(elTurnPopover, t)
+  );
+
+  const acts = document.createElement("div");
+  acts.className = "thread-acts";
+
+  const btnCopyId = document.createElement("button");
+  btnCopyId.type = "button";
+  btnCopyId.className = "copy-id-btn";
+  btnCopyId.innerHTML = COPY_SVG;
+  btnCopyId.title = "复制对话 ID";
+  btnCopyId.setAttribute("aria-label", "复制对话 ID");
+  btnCopyId.addEventListener("click", (e) => {
+    e.stopPropagation();
+    void copyThreadIdWithFeedback(t.threadId, btnCopyId);
+  });
+
   const btnMore = document.createElement("button");
   btnMore.type = "button";
   btnMore.className = "more-btn";
   btnMore.textContent = "···";
-  btnMore.title = "会话操作（或右键点击此行）";
-  btnMore.setAttribute("aria-label", "会话操作");
+  btnMore.title = "更多操作";
+  btnMore.setAttribute("aria-label", "更多操作");
   btnMore.addEventListener("click", (e) => {
     e.stopPropagation();
     const r = btnMore.getBoundingClientRect();
     openThreadCtxMenu(t, r.right - 144, r.bottom + 4, item);
   });
 
-  item.append(main, btnMore);
+  acts.append(btnCopyId, btnMore);
+  item.append(main, acts);
   return item;
+}
+
+function turnRecordKey(r: TurnMetricRecord): string {
+  return `${r.threadId}|${r.turnId}|${r.ts}`;
+}
+
+function hideTurnPopover() {
+  if (turnHoverTimer !== null) {
+    clearTimeout(turnHoverTimer);
+    turnHoverTimer = null;
+  }
+  popoverAnchorEl = null;
+  pendingPopoverAnchor = null;
+  elTurnPopover.classList.remove("open");
+  elTurnPopover.setAttribute("aria-hidden", "true");
+}
+
+function hidePopoverIfInside(container: HTMLElement) {
+  if (
+    (popoverAnchorEl && (!popoverAnchorEl.isConnected || container.contains(popoverAnchorEl))) ||
+    (pendingPopoverAnchor && (!pendingPopoverAnchor.isConnected || container.contains(pendingPopoverAnchor)))
+  ) {
+    hideTurnPopover();
+  }
+}
+
+function positionPopoverNearCursor(anchor: HTMLElement, clientX: number) {
+  const rect = anchor.getBoundingClientRect();
+  const popRect = elTurnPopover.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let x = clientX + 14;
+  if (x + popRect.width > vw - 8) {
+    const leftSide = clientX - popRect.width - 14;
+    x = leftSide >= 8 ? leftSide : clientX - popRect.width / 2;
+  }
+  x = Math.max(8, Math.min(x, vw - popRect.width - 8));
+
+  const preferTop = rect.top - popRect.height - 8;
+  const preferBottom = rect.bottom + 8;
+  const inUpperHalf = rect.top < vh * 0.45;
+  const y = inUpperHalf
+    ? preferBottom + popRect.height <= vh - 8
+      ? preferBottom
+      : Math.max(8, preferTop)
+    : preferTop >= 8
+      ? preferTop
+      : Math.min(preferBottom, Math.max(8, vh - popRect.height - 8));
+  elTurnPopover.style.left = `${Math.round(x)}px`;
+  elTurnPopover.style.top = `${Math.round(y)}px`;
+}
+
+function openPopoverForAnchor(anchor: HTMLElement, clientX: number, renderContent: () => void) {
+  renderContent();
+  popoverAnchorEl = anchor;
+  popoverPointerX = clientX;
+  elTurnPopover.classList.add("open");
+  elTurnPopover.setAttribute("aria-hidden", "false");
+  positionPopoverNearCursor(anchor, clientX);
+}
+
+function attachHoverPopover(anchor: HTMLElement, canShow: () => boolean, renderContent: () => void) {
+  anchor.addEventListener("mouseenter", (e) => {
+    if (!canShow()) return;
+    popoverPointerX = e.clientX;
+    if (turnHoverTimer !== null) {
+      clearTimeout(turnHoverTimer);
+      turnHoverTimer = null;
+    }
+    if (elTurnPopover.classList.contains("open")) {
+      pendingPopoverAnchor = null;
+      openPopoverForAnchor(anchor, popoverPointerX, renderContent);
+      return;
+    }
+    pendingPopoverAnchor = anchor;
+    turnHoverTimer = setTimeout(() => {
+      turnHoverTimer = null;
+      pendingPopoverAnchor = null;
+      if (anchor.isConnected && canShow()) openPopoverForAnchor(anchor, popoverPointerX, renderContent);
+    }, 160);
+  });
+  anchor.addEventListener("mousemove", (e) => {
+    popoverPointerX = e.clientX;
+    if (popoverAnchorEl === anchor && elTurnPopover.classList.contains("open")) {
+      positionPopoverNearCursor(anchor, e.clientX);
+    }
+  });
+  anchor.addEventListener("mouseleave", () => {
+    if (popoverAnchorEl === anchor || pendingPopoverAnchor === anchor) {
+      hideTurnPopover();
+    }
+  });
+}
+
+function populateThreadPopover(container: HTMLElement, t: MonitorThreadItem) {
+  container.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "td-head";
+  const title = document.createElement("div");
+  title.className = "td-title-wrap";
+  title.textContent = t.title || t.project || t.threadId;
+  head.appendChild(title);
+  if (t.active || t.loaded) {
+    const badge = document.createElement("span");
+    badge.className = `thread-badge ${t.active ? "run" : "lock"}`;
+    badge.textContent = t.active ? "运行中" : "占用中";
+    head.appendChild(badge);
+  }
+  container.appendChild(head);
+
+  const grid = document.createElement("div");
+  grid.className = "td-grid cols-4";
+  const addCell = (k: string, v: string, cls = "") => {
+    const cell = document.createElement("div");
+    cell.className = "td-cell";
+    const ke = document.createElement("span");
+    ke.className = "td-k";
+    ke.textContent = k;
+    const ve = document.createElement("span");
+    ve.className = `td-v${cls ? ` ${cls}` : ""}`;
+    ve.textContent = v;
+    cell.append(ke, ve);
+    grid.appendChild(cell);
+  };
+
+  const cacheCls = t.cacheRate !== null ? (t.cacheRate >= 80 ? "ok" : t.cacheRate >= 40 ? "warn" : "muted") : "muted";
+  const effShort = formatShortEffort(t.effort);
+  const modelLabel = t.model ? (effShort ? `${t.model} ${effShort}` : t.model) : "";
+  addCell("轮次", t.turns > 0 ? `${t.turns}轮` : "-");
+  addCell("消耗", formatTokens(t.totalTokens) || "0");
+  addCell("缓存", t.cacheRate !== null ? `${t.cacheRate}%` : "-", cacheCls);
+  addCell("耗时", t.totalDurationMs ? formatDuration(t.totalDurationMs) : "-", "muted");
+  container.appendChild(grid);
+
+  const meta = document.createElement("div");
+  meta.className = "td-meta-list";
+  const addMeta = (k: string, v: string) => {
+    if (!v) return;
+    const row = document.createElement("div");
+    row.className = "td-meta-row";
+    const ke = document.createElement("span");
+    ke.className = "td-meta-k";
+    ke.textContent = k;
+    const ve = document.createElement("span");
+    ve.className = "td-meta-v";
+    ve.textContent = v;
+    row.append(ke, ve);
+    meta.appendChild(row);
+  };
+  addMeta("模型", modelLabel);
+  addMeta("目录", t.cwd || t.project);
+  addMeta("ID", t.threadId);
+  container.appendChild(meta);
+}
+
+function populateModelPopover(container: HTMLElement, m: ModelUsageStat) {
+  container.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "td-head";
+  const title = document.createElement("div");
+  title.className = "td-title";
+  const mSpan = document.createElement("span");
+  mSpan.className = "td-title-model";
+  mSpan.textContent = m.model;
+  title.appendChild(mSpan);
+  const effShort = formatShortEffort(m.effort);
+  if (effShort) {
+    const eSpan = document.createElement("span");
+    eSpan.className = "effort-tag";
+    eSpan.textContent = effShort;
+    title.appendChild(eSpan);
+  }
+  const turnsEl = document.createElement("span");
+  turnsEl.className = "td-time";
+  turnsEl.textContent = `${m.turns}轮`;
+  head.append(title, turnsEl);
+  container.appendChild(head);
+
+  const grid = document.createElement("div");
+  grid.className = "td-grid";
+  const addCell = (k: string, v: string, cls = "", kExtra?: { text: string; cls?: string }) => {
+    const cell = document.createElement("div");
+    cell.className = "td-cell";
+    const ke = document.createElement("span");
+    ke.className = "td-k";
+    ke.textContent = k;
+    if (kExtra) {
+      const sp = document.createElement("span");
+      sp.className = `td-k-pct${kExtra.cls ? ` ${kExtra.cls}` : ""}`;
+      sp.textContent = kExtra.text;
+      ke.appendChild(sp);
+    }
+    const ve = document.createElement("span");
+    ve.className = `td-v${cls ? ` ${cls}` : ""}`;
+    ve.textContent = v;
+    cell.append(ke, ve);
+    grid.appendChild(cell);
+  };
+  const cacheCls = m.cacheRate !== null ? (m.cacheRate >= 80 ? "ok" : m.cacheRate >= 40 ? "warn" : "muted") : "muted";
+  addCell("输入", formatTokens(m.inputTokens) || "0");
+  addCell("缓存", formatTokens(m.cachedTokens) || "0", cacheCls, m.cacheRate !== null ? { text: `${m.cacheRate}%`, cls: cacheCls } : undefined);
+  addCell("输出", formatTokens(m.outputTokens) || "0");
+  addCell("总消耗", formatTokens(m.totalTokens) || "0");
+  addCell("均首字", formatSec(m.avgTtftMs), "muted");
+  addCell("均速", m.avgTokPerSec !== null ? `${m.avgTokPerSec} tok/s` : "-");
+  container.appendChild(grid);
+}
+
+function populateTurnDetailContainer(
+  container: HTMLElement,
+  r: TurnMetricRecord,
+  opts: { interactive?: boolean; hint?: string }
+) {
+  container.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "td-head";
+
+  const title = document.createElement("div");
+  title.className = "td-title";
+  const mSpan = document.createElement("span");
+  mSpan.className = "td-title-model";
+  mSpan.textContent = r.model;
+  title.appendChild(mSpan);
+  const effShort = formatShortEffort(r.effort);
+  if (effShort) {
+    const eSpan = document.createElement("span");
+    eSpan.className = "effort-tag";
+    eSpan.textContent = effShort;
+    title.appendChild(eSpan);
+  }
+
+  const headRight = document.createElement("div");
+  headRight.className = "td-head-right";
+  const timeEl = document.createElement("span");
+  timeEl.className = "td-time";
+  timeEl.textContent = formatClockTime(r.ts);
+  headRight.appendChild(timeEl);
+
+  if (opts.interactive && r.threadId) {
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "td-copy-btn";
+    copyBtn.textContent = "复制 ID";
+    copyBtn.title = r.threadId;
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void copyThreadIdWithFeedback(r.threadId, copyBtn);
+    });
+    headRight.appendChild(copyBtn);
+  }
+
+  head.append(title, headRight);
+
+  const grid = document.createElement("div");
+  grid.className = "td-grid";
+  const addCell = (k: string, v: string, cls = "", kExtra?: { text: string; cls?: string }) => {
+    const cell = document.createElement("div");
+    cell.className = "td-cell";
+    const ke = document.createElement("span");
+    ke.className = "td-k";
+    ke.textContent = k;
+    if (kExtra) {
+      const sp = document.createElement("span");
+      sp.className = `td-k-pct${kExtra.cls ? ` ${kExtra.cls}` : ""}`;
+      sp.textContent = kExtra.text;
+      ke.appendChild(sp);
+    }
+    const ve = document.createElement("span");
+    ve.className = `td-v${cls ? ` ${cls}` : ""}`;
+    ve.textContent = v;
+    cell.append(ke, ve);
+    grid.appendChild(cell);
+  };
+
+  const cacheCls = r.cacheRate !== null ? (r.cacheRate >= 80 ? "ok" : r.cacheRate >= 40 ? "warn" : "muted") : "muted";
+  addCell("输入", formatTokens(r.inputTokens) || "0");
+  addCell(
+    "缓存",
+    formatTokens(r.cachedTokens) || "0",
+    cacheCls,
+    r.cacheRate !== null ? { text: `${r.cacheRate}%`, cls: cacheCls } : undefined
+  );
+  addCell("输出", formatTokens(r.outputTokens) || "0");
+  addCell("耗时", formatDuration(r.durationMs));
+  addCell("首字", formatSec(r.ttftMs), "muted");
+  addCell("速度", r.tokPerSec !== null ? `${r.tokPerSec} tok/s` : "-");
+
+  container.append(head, grid);
+
+  if (opts.hint) {
+    const hintEl = document.createElement("div");
+    hintEl.className = "td-hint";
+    hintEl.textContent = opts.hint;
+    container.appendChild(hintEl);
+  }
 }
 
 function syncPaneThreadSelectionUI() {
@@ -1251,19 +1789,40 @@ function syncPaneThreadSelectionUI() {
 }
 
 function renderPaneTurns(mon: MonitorState) {
-  const visibleTurns = selectedPaneThreadId
-    ? (threadRecentOverrides.get(selectedPaneThreadId)?.records ?? mon.usage.recent.filter((r) => r.threadId === selectedPaneThreadId))
-    : mon.usage.recent;
+  const visibleThreadIds = new Set(mon.threads.map((t) => t.threadId));
   const focusedThread = selectedPaneThreadId ? mon.threads.find((t) => t.threadId === selectedPaneThreadId) : null;
+  let overrideRecords: TurnMetricRecord[] | null = null;
+  if (selectedPaneThreadId) {
+    const cached = threadRecentOverrides.get(selectedPaneThreadId);
+    if (!focusedThread || focusedThread.turns <= 0) {
+      if (cached) threadRecentOverrides.delete(selectedPaneThreadId);
+      threadTurnsSeq += 1;
+    } else if (cached && cached.turns === focusedThread.turns && cached.updatedAt === focusedThread.updatedAt) {
+      overrideRecords = cached.records;
+    } else if (cached) {
+      threadRecentOverrides.delete(selectedPaneThreadId);
+    }
+  }
+  const visibleTurns = selectedPaneThreadId
+    ? (overrideRecords ?? (focusedThread && focusedThread.turns > 0 ? mon.usage.recent.filter((r) => r.threadId === selectedPaneThreadId) : []))
+    : mon.usage.recent.filter((r) => visibleThreadIds.has(r.threadId));
 
   const turnsSig = JSON.stringify([
-    paneScopeSeq, selectedPaneThreadId, visibleTurns.length, visibleTurns[0],
-    focusedThread
-      ? [focusedThread.turns, focusedThread.totalTokens, focusedThread.cacheRate, focusedThread.avgTokPerSec]
-      : mon.usage.totals,
+    paneScopeSeq,
+    selectedPaneThreadId,
+    expandedTurnKey,
+    selectedPaneThreadId
+      ? focusedThread
+        ? [focusedThread.threadId, focusedThread.turns, focusedThread.totalTokens, focusedThread.totalDurationMs, focusedThread.cacheRate]
+        : null
+      : mon.threads.map((t) => [t.threadId, t.turns, t.totalTokens]),
+    visibleTurns.length,
+    visibleTurns[0],
+    visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1]?.ts : 0,
   ]);
   if (turnsSig === lastPaneTurnsSig) return;
   lastPaneTurnsSig = turnsSig;
+  hidePopoverIfInside(elPaneTurnsScroll);
 
   elPaneDetailsLabel.textContent = "调用详情";
   btnPaneClearFilter.style.display = focusedThread ? "inline-flex" : "none";
@@ -1273,49 +1832,59 @@ function renderPaneTurns(mon: MonitorState) {
     const fTok = formatTokens(focusedThread.totalTokens);
     if (fTok) sumParts.push(fTok);
     if (focusedThread.cacheRate !== null) sumParts.push(`缓 ${focusedThread.cacheRate}%`);
-    if (focusedThread.avgTokPerSec !== null) sumParts.push(`${focusedThread.avgTokPerSec} tok/s`);
+    const fDurMs =
+      focusedThread.totalDurationMs && focusedThread.totalDurationMs > 0
+        ? focusedThread.totalDurationMs
+        : visibleTurns.reduce((acc, r) => acc + Math.max(0, r.durationMs), 0);
+    if (fDurMs > 0) {
+      const durStr = formatDuration(fDurMs);
+      sumParts.push(focusedThread.turns > 1 ? `共 ${durStr}` : durStr);
+    }
   } else if (visibleTurns.length > 0) {
     let tokSum = 0;
     let inSum = 0;
     let cacheSum = 0;
-    let outSum = 0;
-    let genSum = 0;
+    let durSum = 0;
     for (const r of visibleTurns) {
       tokSum += r.totalTokens;
       inSum += r.inputTokens;
       cacheSum += r.cachedTokens;
-      if (r.outputTokens > 0 && r.genMs > 0) {
-        outSum += r.outputTokens;
-        genSum += r.genMs;
-      }
+      if (r.durationMs > 0) durSum += r.durationMs;
     }
     const totStr = formatTokens(tokSum);
     if (totStr) sumParts.push(totStr);
     if (inSum > 0) sumParts.push(`缓 ${Math.round((cacheSum / inSum) * 1000) / 10}%`);
-    if (outSum > 0 && genSum > 0) sumParts.push(`${Math.round((outSum / (genSum / 1000)) * 10) / 10} tok/s`);
+    if (durSum > 0) {
+      const durStr = formatDuration(durSum);
+      sumParts.push(visibleTurns.length > 1 ? `共 ${durStr}` : durStr);
+    }
   }
   elPaneTurnsSummary.textContent = sumParts.join(" · ");
 
   const prevTurnsScroll = elPaneTurnsScroll.scrollTop;
   elPaneTurnsScroll.innerHTML = "";
   if (visibleTurns.length === 0) {
-    elPaneTurnsScroll.innerHTML = `<div class="m-empty">${focusedThread ? "该会话暂无经本插件记录的调用详情" : "本插件发起 Codex 对话后自动显示调用详情"}</div>`;
+    elPaneTurnsScroll.innerHTML = `<div class="m-empty">${focusedThread ? "暂无调用记录" : "发起对话后显示"}</div>`;
   } else {
     const tbl = document.createElement("table");
     tbl.className = "m-table";
-    tbl.innerHTML = `<thead><tr><th>时间</th><th>模型</th><th class="num col-mid">首字</th><th class="num">缓存</th><th class="num">速度</th><th class="num col-wide">消耗</th></tr></thead>`;
+    tbl.innerHTML = `<thead><tr><th>时间</th><th>模型</th><th class="num col-p4">首字</th><th class="num col-p2">耗时</th><th class="num">缓存</th><th class="num col-p3">速度</th><th class="num">消耗</th></tr></thead>`;
     const tbody = document.createElement("tbody");
     for (const r of visibleTurns) {
+      const rKey = turnRecordKey(r);
+      const isExpanded = expandedTurnKey === rKey;
       const tr = document.createElement("tr");
-      tr.title = [
-        r.effort ? `${r.model} (${r.effort})` : r.model,
-        `总计 ${formatTokens(r.totalTokens) || "0"}`,
-        `输入 ${formatTokens(r.inputTokens) || "0"}`,
-        `缓存 ${formatTokens(r.cachedTokens) || "0"}`,
-        `输出 ${formatTokens(r.outputTokens) || "0"}`,
-        `首字 ${formatSec(r.ttftMs)}`,
-        `耗时 ${formatSec(r.durationMs)}`,
-      ].join(" · ");
+      tr.className = `turn-row${isExpanded ? " expanded" : ""}`;
+      attachHoverPopover(
+        tr,
+        () => expandedTurnKey !== rKey,
+        () => populateTurnDetailContainer(elTurnPopover, r, { interactive: false, hint: "左键固定详情" })
+      );
+      tr.addEventListener("click", () => {
+        hideTurnPopover();
+        expandedTurnKey = expandedTurnKey === rKey ? null : rKey;
+        if (lastMonitor) renderPaneTurns(normalizePaneMonitorScope(lastMonitor));
+      });
 
       const fullTime = formatClockTime(r.ts);
       const tdTime = document.createElement("td");
@@ -1346,23 +1915,40 @@ function renderPaneTurns(mon: MonitorState) {
       tdModel.appendChild(mWrap);
 
       const tdTtft = document.createElement("td");
-      tdTtft.className = "num muted col-mid";
+      tdTtft.className = "num muted col-p4";
       tdTtft.textContent = formatSec(r.ttftMs);
+
+      const tdDur = document.createElement("td");
+      tdDur.className = "num muted col-p2";
+      tdDur.textContent = formatDuration(r.durationMs);
 
       const tdCache = document.createElement("td");
       tdCache.className = `num${r.cacheRate !== null ? (r.cacheRate >= 80 ? " cache-hi" : r.cacheRate >= 40 ? " cache-mid" : " muted") : " muted"}`;
       tdCache.textContent = r.cacheRate !== null ? `${r.cacheRate}%` : "-";
 
       const tdSpeed = document.createElement("td");
-      tdSpeed.className = "num";
+      tdSpeed.className = "num col-p3";
       tdSpeed.textContent = r.tokPerSec !== null ? `${r.tokPerSec} tok/s` : "-";
 
       const tdTok = document.createElement("td");
-      tdTok.className = "num muted col-wide";
+      tdTok.className = "num muted";
       tdTok.textContent = formatTokens(r.totalTokens) || "0";
 
-      tr.append(tdTime, tdModel, tdTtft, tdCache, tdSpeed, tdTok);
+      tr.append(tdTime, tdModel, tdTtft, tdDur, tdCache, tdSpeed, tdTok);
       tbody.appendChild(tr);
+
+      if (isExpanded) {
+        const dTr = document.createElement("tr");
+        dTr.className = "turn-detail-row";
+        const dTd = document.createElement("td");
+        dTd.colSpan = 7;
+        const card = document.createElement("div");
+        card.className = "turn-detail-card";
+        populateTurnDetailContainer(card, r, { interactive: true });
+        dTd.appendChild(card);
+        dTr.appendChild(dTd);
+        tbody.appendChild(dTr);
+      }
     }
     tbl.appendChild(tbody);
     elPaneTurnsScroll.appendChild(tbl);
@@ -1371,7 +1957,8 @@ function renderPaneTurns(mon: MonitorState) {
 }
 
 function normalizePaneMonitorScope(mon: MonitorState): MonitorState {
-  // 首次快开快照未带服务端过滤时，先按当前项目在客户端对齐，避免首帧闪现其他项目会话
+  const baseThreads = mon.pluginOnly ? mon.threads : mon.threads.filter((t) => t.turns > 0 || t.active);
+  // 首次快开快照未带服务端过滤时，先按当前项目在客户端对齐，避免首帧闪现其他项目或 Codex 原生会话
   if (paneProjectFilter === null && mon.activeProject == null) {
     const target = (mon.currentProject || "").trim();
     if (!target) {
@@ -1379,12 +1966,12 @@ function normalizePaneMonitorScope(mon: MonitorState): MonitorState {
       if (!hasHydratedOnce) {
         return { ...mon, threads: [], usage: { ...mon.usage, recent: [] } };
       }
-      return mon;
+      return { ...mon, threads: baseThreads };
     }
     const key = (s: string) => (rawPlatform === "Windows" ? s.toLowerCase() : s);
     const matches = (item: { cwd: string; project: string }) =>
       mon.currentCwd && item.cwd ? sameCwd(item.cwd, mon.currentCwd) : key(item.project) === key(target);
-    const filteredThreads = mon.threads.filter(matches);
+    const filteredThreads = baseThreads.filter(matches);
     const filteredRecent = mon.usage.recent.filter(matches);
     return {
       ...mon,
@@ -1393,7 +1980,7 @@ function normalizePaneMonitorScope(mon: MonitorState): MonitorState {
       usage: { ...mon.usage, recent: filteredRecent },
     };
   }
-  return mon;
+  return baseThreads === mon.threads ? mon : { ...mon, threads: baseThreads };
 }
 
 function renderPaneScopeButton(mon: MonitorState) {
@@ -1424,6 +2011,7 @@ function renderPaneMonitor(rawMon: MonitorState) {
   const mon = normalizePaneMonitorScope(rawMon);
   if (selectedPaneThreadId && !mon.threads.some((t) => t.threadId === selectedPaneThreadId)) {
     selectedPaneThreadId = null;
+    expandedTurnKey = null;
   }
 
   const threadsSig = JSON.stringify([
@@ -1441,6 +2029,7 @@ function renderPaneMonitor(rawMon: MonitorState) {
 
 function renderPaneThreads(mon: MonitorState) {
   renderPaneScopeButton(mon);
+  hidePopoverIfInside(elPaneThreadsScroll);
   const prevThreadScroll = elPaneThreadsScroll.scrollTop;
   elPaneThreadsScroll.innerHTML = "";
   if (mon.threads.length > 0) {
@@ -1454,6 +2043,7 @@ function renderPaneThreads(mon: MonitorState) {
           onSelect: () => {
             if (selectedPaneThreadId === t.threadId) return;
             selectedPaneThreadId = t.threadId;
+            expandedTurnKey = null;
             syncPaneThreadSelectionUI();
             const latest = normalizePaneMonitorScope(lastMonitor!);
             renderPaneTurns(latest);
@@ -1465,11 +2055,7 @@ function renderPaneThreads(mon: MonitorState) {
     elPaneThreadsScroll.scrollTop = prevThreadScroll;
   } else {
     elPaneThreadsSection.classList.add("empty-threads");
-    const emptyMsg = !hasHydratedOnce
-      ? "同步中..."
-      : paneProjectFilter === "__all__"
-        ? "暂无未归档的 Codex 对话"
-        : "当前项目暂无未归档的 Codex 对话";
+    const emptyMsg = !hasHydratedOnce ? "同步中..." : "暂无活跃对话";
     elPaneThreadsScroll.innerHTML = `<div class="pane-threads-empty">${emptyMsg}</div>`;
   }
 }
@@ -1492,58 +2078,70 @@ function renderGlobalUsage(mon: MonitorState) {
   addKpi("调用次数", String(totals.turns));
   addKpi("涉及对话", String(totals.threadCount));
   addKpi("累计消耗", formatTokens(totals.totalTokens) || "0");
-  addKpi("平均首字", formatSec(totals.avgTtftMs));
   addKpi("平均缓存", totals.cacheRate !== null ? `${totals.cacheRate}%` : "-", totals.cacheRate !== null && totals.cacheRate >= 80 ? "ok" : "");
-  addKpi("平均速度", totals.avgTokPerSec !== null ? `${totals.avgTokPerSec} tok/s` : "-");
 
+  hidePopoverIfInside(elUsageModelsWrap);
   elUsageModelsWrap.innerHTML = "";
   if (mon.usage.byModel.length === 0) {
-    elUsageModelsWrap.innerHTML = `<div class="m-empty">暂无模型消耗记录</div>`;
+    elUsageModelsWrap.innerHTML = `<div class="m-empty">暂无记录</div>`;
   } else {
     const tbl = document.createElement("table");
     tbl.className = "m-table";
-    tbl.innerHTML = `<thead><tr><th>模型</th><th class="num">轮次</th><th class="num">首字</th><th class="num">缓存</th><th class="num">均速</th><th class="num">消耗</th></tr></thead>`;
+    tbl.innerHTML = `<thead><tr><th>模型</th><th class="num">轮次</th><th class="num">缓存</th><th class="num">消耗</th></tr></thead>`;
     const tbody = document.createElement("tbody");
     for (const m of mon.usage.byModel) {
       const tr = document.createElement("tr");
-      tr.title = `输入 ${formatTokens(m.inputTokens) || "0"} · 缓存 ${formatTokens(m.cachedTokens) || "0"} · 输出 ${formatTokens(m.outputTokens) || "0"}`;
+      attachHoverPopover(
+        tr,
+        () => !elCtxMenu.classList.contains("open"),
+        () => populateModelPopover(elTurnPopover, m)
+      );
 
       const tdModel = document.createElement("td");
       tdModel.className = "model-cell";
-      tdModel.textContent = m.model;
+      const mWrap = document.createElement("span");
+      mWrap.className = "model-wrap";
+      const mName = document.createElement("span");
+      mName.className = "model-name";
+      mName.textContent = m.model;
+      mWrap.appendChild(mName);
+      const effShort = formatShortEffort(m.effort);
+      if (effShort) {
+        const mEff = document.createElement("span");
+        mEff.className = "effort-tag";
+        mEff.textContent = effShort;
+        mWrap.appendChild(mEff);
+      }
+      tdModel.appendChild(mWrap);
 
       const tdTurns = document.createElement("td");
       tdTurns.className = "num muted";
       tdTurns.textContent = String(m.turns);
 
-      const tdTtft = document.createElement("td");
-      tdTtft.className = "num muted";
-      tdTtft.textContent = formatSec(m.avgTtftMs);
-
       const tdCache = document.createElement("td");
       tdCache.className = `num${m.cacheRate !== null ? (m.cacheRate >= 80 ? " cache-hi" : m.cacheRate >= 40 ? " cache-mid" : " muted") : " muted"}`;
       tdCache.textContent = m.cacheRate !== null ? `${m.cacheRate}%` : "-";
-
-      const tdSpeed = document.createElement("td");
-      tdSpeed.className = "num muted";
-      tdSpeed.textContent = m.avgTokPerSec !== null ? `${m.avgTokPerSec} tok/s` : "-";
 
       const tdTotal = document.createElement("td");
       tdTotal.className = "num";
       tdTotal.textContent = formatTokens(m.totalTokens) || "0";
 
-      tr.append(tdModel, tdTurns, tdTtft, tdCache, tdSpeed, tdTotal);
+      tr.append(tdModel, tdTurns, tdCache, tdTotal);
       tbody.appendChild(tr);
     }
     tbl.appendChild(tbody);
     elUsageModelsWrap.appendChild(tbl);
   }
 
+  hidePopoverIfInside(elUsageThreadsList);
   elUsageThreadsList.innerHTML = "";
-  if (mon.threads.length === 0) {
-    elUsageThreadsList.innerHTML = `<div class="m-empty">暂无最近会话</div>`;
+  const pluginThreads = mon.pluginOnly
+    ? mon.threads
+    : mon.threads.filter((t) => t.turns > 0 || t.active);
+  if (pluginThreads.length === 0) {
+    elUsageThreadsList.innerHTML = `<div class="m-empty">暂无会话</div>`;
   } else {
-    for (const t of mon.threads) {
+    for (const t of pluginThreads) {
       elUsageThreadsList.appendChild(buildThreadRow(t, { inPane: false }));
     }
   }
@@ -1583,14 +2181,14 @@ async function fetchThreadTurns({ threadId, turns, updatedAt }: MonitorThreadIte
   try {
     const res = await app.callServerTool({
       name: "app_get_monitor",
-      arguments: { threadId, limit: 200, recentOnly: true },
+      arguments: { threadId, limit: 200, recentOnly: true, ...getPaneScopeArgs() },
     });
     if (seq !== threadTurnsSeq || scopeSeq !== paneScopeSeq) return;
     const sc = res.structuredContent as { usage?: { recent?: TurnMetricRecord[] } } | undefined;
     if (sc?.usage?.recent) {
       threadRecentOverrides.set(threadId, { turns, updatedAt, records: sc.usage.recent });
       if (selectedPaneThreadId === threadId && lastMonitor && surfaceMode === "pane") {
-        renderPaneTurns(lastMonitor);
+        renderPaneTurns(normalizePaneMonitorScope(lastMonitor));
       }
     }
   } catch {
@@ -1662,11 +2260,13 @@ async function pollPaneMonitorSilent() {
   const run = (async () => {
     try {
       const scopeSeq = paneScopeSeq;
+      const monSeq = ++monitorReqSeq;
       const res = await app.callServerTool({
         name: "app_get_monitor",
         arguments: {
           limit: 200,
           includeRecent: true,
+          activeThreadsOnly: true,
           includeQuotaCache: true,
           ...getPaneScopeArgs(),
         },
@@ -1674,7 +2274,7 @@ async function pollPaneMonitorSilent() {
       if (scopeSeq !== paneScopeSeq || surfaceMode !== "pane" || activePaneTab !== "main" ||
           document.visibilityState !== "visible" || isPaneInteractionBusy()) return;
       const sc = res.structuredContent as unknown as MonitorState | undefined;
-      if (!sc?.usage) return;
+      if (res.isError || !sc?.usage || !canApplyMonitorSeq(monSeq)) return;
       lastMonitor = sc;
       renderPaneMonitorQuota(sc);
       renderPaneMonitor(sc);
@@ -1713,26 +2313,34 @@ function renderPaneMonitorQuota({ connected, quota }: MonitorState) {
   }
 }
 
-async function refreshMonitorOnly() {
+async function refreshMonitorOnly(): Promise<boolean> {
   try {
     const scopeSeq = paneScopeSeq;
+    const reqUsageSeq = usageRangeSeq;
+    const monSeq = ++monitorReqSeq;
+    const isPane = surfaceMode === "pane";
     const res = await app.callServerTool({
       name: "app_get_monitor",
       arguments: {
         limit: 200,
-        includeRecent: surfaceMode === "pane",
-        ...(surfaceMode === "pane" ? { includeQuotaCache: true, ...getPaneScopeArgs() } : {}),
+        includeRecent: isPane,
+        ...(isPane ? { activeThreadsOnly: true, includeQuotaCache: true, ...getPaneScopeArgs() } : getGlobalMonitorArgs()),
       },
     });
     const sc = res.structuredContent as unknown as MonitorState | undefined;
-    if (scopeSeq !== paneScopeSeq) return;
-    if (sc && sc.usage) {
-      if (surfaceMode === "pane") renderPaneMonitorQuota(sc);
+    if (isPane ? scopeSeq !== paneScopeSeq : reqUsageSeq !== usageRangeSeq) return true;
+    if (res.isError || !sc?.usage) {
+      throw new Error("未返回监控数据");
+    }
+    if (canApplyMonitorSeq(monSeq)) {
+      if (isPane) renderPaneMonitorQuota(sc);
       renderMonitor(sc);
     }
+    return true;
   } catch (err) {
     const msg = `刷新失败：${err instanceof Error ? err.message : String(err)}`;
     showFlash(surfaceMode === "pane" ? elPaneFlash : elUsageFlash, msg, true);
+    return false;
   }
 }
 
@@ -1758,16 +2366,19 @@ async function saveQuickPatch(patch: Partial<CodexControlConfig>) {
 async function runThreadAction(action: "close" | "archive" | "delete", threadId?: string, btn?: HTMLButtonElement) {
   if (btn) btn.disabled = true;
   const label = action === "close" ? "释放" : action === "archive" ? "归档" : "删除";
-  const targetFlash = surfaceMode === "pane" ? elPaneFlash : elUsageFlash;
+  const isPane = surfaceMode === "pane";
+  const targetFlash = isPane ? elPaneFlash : elUsageFlash;
   try {
     const scopeSeq = paneScopeSeq;
+    const reqUsageSeq = usageRangeSeq;
+    const monSeq = ++monitorReqSeq;
     const res = await app.callServerTool({
       name: "app_manage_thread",
       arguments: {
         action,
         ...(threadId ? { threadId } : {}),
-        includeRecent: surfaceMode === "pane",
-        ...(surfaceMode === "pane" ? getPaneScopeArgs() : {}),
+        includeRecent: isPane,
+        ...(isPane ? { activeThreadsOnly: true, ...getPaneScopeArgs() } : getGlobalMonitorArgs()),
       },
     });
     const sc = res.structuredContent as { ok?: boolean; monitor?: MonitorState; closed?: string[]; error?: string } | undefined;
@@ -1778,10 +2389,10 @@ async function runThreadAction(action: "close" | "archive" | "delete", threadId?
       showFlash(targetFlash, errText.slice(0, 32), true);
       return;
     }
-    if (scopeSeq !== paneScopeSeq) return;
-    if (sc.monitor) {
+    if (isPane ? scopeSeq !== paneScopeSeq : reqUsageSeq !== usageRangeSeq) return;
+    if (sc.monitor && canApplyMonitorSeq(monSeq)) {
       renderMonitor(sc.monitor);
-    } else {
+    } else if (!sc.monitor) {
       await refreshMonitorOnly();
     }
     if (action === "close" && !threadId) {
@@ -2018,10 +2629,6 @@ function renderQuota(
   }
 
   const foot: string[] = [];
-  const todayStr = formatTokens(quota.todayTokens);
-  if (todayStr) foot.push(`今日消耗 ${todayStr}`);
-  const sessionStr = formatTokens(quota.sessionTokens?.total);
-  if (sessionStr) foot.push(`当前会话 ${sessionStr}`);
   if (guard.enabled) {
     const modeTxt = guard.mode === "block" ? "阻止新任务" : "提醒主 Agent";
     foot.push(`低额度：${modeTxt}`);
@@ -2056,7 +2663,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   lastPaneQuotaSig = "";
   lastQuota = state.account?.quota ?? null;
 
-  const pluginVer = state.pluginVersion || "0.1.4";
+  const pluginVer = state.pluginVersion || "0.1.5";
   elPluginVer.textContent = pluginVer;
   elPaneVer.textContent = pluginVer;
   if (!btnApplyUpdate.dataset.version) {
@@ -2219,7 +2826,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   }
 }
 
-const app = new App({ name: "hip-agy-codex", version: "0.1.4" }, {});
+const app = new App({ name: "hip-agy-codex", version: "0.1.5" }, {});
 
 function inferThemeFromColor(colorStr?: string): "dark" | "light" | null {
   if (!colorStr) return null;
@@ -2294,12 +2901,15 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
   const run = (async () => {
     try {
       const scopeSeq = paneScopeSeq;
+      const reqUsageSeq = usageRangeSeq;
+      const monSeq = ++monitorReqSeq;
+      const isPane = surfaceMode === "pane";
       const res = await app.callServerTool({
         name: "app_get_settings",
         arguments: {
-          includeRecent: surfaceMode === "pane",
-          lightweight: surfaceMode === "pane",
-          ...(surfaceMode === "pane" ? getPaneScopeArgs() : {}),
+          includeRecent: isPane,
+          lightweight: isPane,
+          ...(isPane ? { activeThreadsOnly: true, ...getPaneScopeArgs() } : getGlobalMonitorArgs()),
         },
       });
       if (myRefreshSeq !== refreshSeq) return;
@@ -2307,7 +2917,9 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
       lastFullQuotaSyncAt = lastPanePollAt;
       const sc = res.structuredContent as unknown as PanelState | undefined;
       if (sc && sc.config) {
-        if (scopeSeq !== paneScopeSeq) delete sc.monitor;
+        if ((isPane ? scopeSeq !== paneScopeSeq : reqUsageSeq !== usageRangeSeq) || !canApplyMonitorSeq(monSeq)) {
+          delete sc.monitor;
+        }
         const configStale = configMutationSeq !== startSeq;
         const editedDuringRefresh = formEditedSeq !== startEditSeq;
         renderState(sc, { preserveDirtyForm: silent || editedDuringRefresh, configStale });
@@ -2501,7 +3113,7 @@ async function checkUpdate(opts?: { force?: boolean; silent?: boolean }) {
     btnCheckUpdate.disabled = true;
     btnApplyUpdate.style.display = "none";
     delete btnApplyUpdate.dataset.version;
-    elUpdateStatusText.textContent = "正在检查 GitHub Release...";
+    elUpdateStatusText.textContent = "检查更新中...";
     elUpdateStatusText.className = "update-status";
   }
   try {
@@ -2527,14 +3139,14 @@ async function checkUpdate(opts?: { force?: boolean; silent?: boolean }) {
     if (sc.noRelease) {
       elTabUpdateDot.classList.remove("show");
       if (!silent) {
-        elUpdateStatusText.textContent = `v${sc.currentVersion || elPluginVer.textContent} · 仓库尚未发布 Release`;
+        elUpdateStatusText.textContent = `v${sc.currentVersion || elPluginVer.textContent} · 暂无发布版本`;
         elUpdateStatusText.className = "desc update-status";
       }
       return;
     }
     if (sc.hasUpdate && sc.latestVersion) {
       elTabUpdateDot.classList.add("show");
-      elUpdateStatusText.textContent = `发现新版本 v${sc.latestVersion}（当前 v${sc.currentVersion}）`;
+      elUpdateStatusText.textContent = `有新版 v${sc.latestVersion}`;
       elUpdateStatusText.className = "desc update-status warn";
       if (sc.assetUrl) {
         btnApplyUpdate.textContent = `更新到 v${sc.latestVersion}`;
@@ -2569,7 +3181,7 @@ async function applyPluginUpdate(opts?: { isAuto?: boolean }) {
   const isAuto = Boolean(opts?.isAuto);
   btnApplyUpdate.disabled = true;
   btnCheckUpdate.disabled = true;
-  elUpdateStatusText.textContent = isAuto ? "检测到新版本，正在后台静默升级..." : "正在下载并校验更新包...";
+  elUpdateStatusText.textContent = isAuto ? "后台升级中..." : "正在下载更新...";
   elUpdateStatusText.className = "desc update-status";
   if (!isAuto) setToast("正在更新插件...");
   try {
@@ -2582,8 +3194,8 @@ async function applyPluginUpdate(opts?: { isAuto?: boolean }) {
       if (pendingVer) {
         elUpdateStatusText.textContent =
           sc.reason === "active_tasks"
-            ? `发现新版本 v${pendingVer}（有运行中任务，已延后静默更新）`
-            : `发现新版本 v${pendingVer}（当前 v${elPluginVer.textContent}）`;
+            ? `有新版 v${pendingVer}（任务运行中，稍后升级）`
+            : `有新版 v${pendingVer}`;
         elUpdateStatusText.className = "desc update-status warn";
       } else {
         elUpdateStatusText.textContent = `v${elPluginVer.textContent}`;
@@ -2601,7 +3213,7 @@ async function applyPluginUpdate(opts?: { isAuto?: boolean }) {
     btnApplyUpdate.style.display = "none";
     delete btnApplyUpdate.dataset.version;
     elTabUpdateDot.classList.remove("show");
-    elUpdateStatusText.textContent = `已写入 v${ver}，正在重载（若版本未更新请刷新或重启）`;
+    elUpdateStatusText.textContent = `已更新至 v${ver}，正在重载`;
     elUpdateStatusText.className = "desc update-status ok";
     setToast(`已写入 v${ver}，正在重载...`, "ok");
     setTimeout(() => {

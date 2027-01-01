@@ -711,6 +711,21 @@
       height: 34px;
     }
     .seg.seg-3 { grid-template-columns: 1fr 1fr 1fr; }
+    .seg.seg-4 { grid-template-columns: repeat(4, auto); }
+    .seg.seg-sm {
+      height: 28px;
+      padding: 2px;
+    }
+    .seg.seg-sm button {
+      font-size: 12px;
+      padding: 0 9px;
+    }
+    .usage-head-ctrl {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
     .seg button {
       border: none;
       background: transparent;
@@ -1465,44 +1480,47 @@
       .pane-quick-rows .ctrl-w { width: 100%; }
     }
 
-    /* 调用详情表 4 档精准列响应（严格列序：时间 | 模型+强度 | 首字 | 缓存 | 速度 | 消耗）
-       Chrome 实测最宽样本（23:59:59 + gpt-6.3-astra xhigh + 128.4 tok/s + 999.9K）零溢出断点：
-       - ≥ 424px：全部 6 列 + 完整时间 HH:MM:SS
-       - 384~423px：全部 6 列 + 短时间 HH:MM（紧缩内边距）
-       - 334~383px：5 列（隐藏消耗）
-       - < 334px：4 列（再隐藏首字） */
-    .col-wide { display: table-cell; }
-    .col-mid { display: table-cell; }
+    /* 调用详情表 7 列渐进优先响应（固定列序：时间 | 模型+深度 | 首字 | 耗时 | 缓存 | 速度 | 消耗）
+       Chrome 实测最宽样本（23:59:59 + gpt-6.3-astra xhigh + 12.4s + 14m28s + 99.8% + 128.4 tok/s + 999.9K）零溢出断点：
+       - ≥ 470px：全部 7 列 + 完整时间 HH:MM:SS（首字最低优先级，宽栏显示）
+       - 426~469px：6 列 + 完整时间 HH:MM:SS（隐藏首字）
+       - 390~425px：6 列 + 短时间 HH:MM（紧缩内边距）
+       - 312~389px：5 列 + 短时间 HH:MM（再隐藏速度，优先保留耗时）
+       - < 312px：4 列 + 短时间 HH:MM（仅留核心：时间 / 模型 / 缓存 / 消耗） */
+    .col-p2, .col-p3, .col-p4 { display: table-cell; }
     .time-short { display: none; }
     #paneTurnsScroll .m-table { font-size: 12px; }
     #paneTurnsScroll .m-table th,
     #paneTurnsScroll .m-table td { padding: 6px 4px; }
-    #paneTurnsScroll .m-table .model-cell { max-width: 148px; }
-    @media (min-width: 480px) {
+    #paneTurnsScroll .m-table .model-cell { max-width: 152px; }
+    @media (min-width: 496px) {
       #paneTurnsScroll .m-table { font-size: 12.5px; }
       #paneTurnsScroll .m-table th,
       #paneTurnsScroll .m-table td { padding: 6px 5px; }
       #paneTurnsScroll .m-table .model-cell { max-width: 185px; }
     }
-    @media (max-width: 423px) {
+    @media (max-width: 469px) {
+      .col-p4 { display: none; }
+    }
+    @media (max-width: 425px) {
       .pane-shell { padding: 10px 12px 6px; }
       .time-full { display: none; }
       .time-short { display: inline; }
       #paneTurnsScroll .m-table th,
       #paneTurnsScroll .m-table td { padding: 6px 3px; }
+      #paneTurnsScroll .m-table .model-cell { max-width: 132px; }
+    }
+    @media (max-width: 389px) {
+      .pane-shell { padding: 8px 10px 6px; }
+      .col-p3 { display: none; }
       #paneTurnsScroll .m-table .model-cell { max-width: 126px; }
     }
-    @media (max-width: 383px) {
-      .pane-shell { padding: 8px 10px 6px; }
-      .col-wide { display: none; }
-      #paneTurnsScroll .m-table .model-cell { max-width: 118px; }
-    }
-    @media (max-width: 333px) {
-      .col-mid { display: none; }
+    @media (max-width: 311px) {
+      .col-p2 { display: none; }
       #paneTurnsScroll .m-table .model-cell { max-width: 112px; }
     }
-    @media (max-width: 300px) {
-      #paneTurnsScroll .m-table .model-cell { max-width: 92px; }
+    @media (max-width: 285px) {
+      #paneTurnsScroll .m-table .model-cell { max-width: 96px; }
     }
 
     /* 侧栏极简项目切换（仅多项目时显示，与对话标题同行不占垂直空间） */
@@ -1722,7 +1740,8 @@
       background: var(--ui);
       margin: 3px 4px;
     }
-    .more-btn {
+    .more-btn,
+    .copy-id-btn {
       border: none;
       background: transparent;
       color: var(--tx-3);
@@ -1735,10 +1754,19 @@
       justify-content: center;
       font-size: 14px;
       line-height: 1;
-      opacity: 0.32;
       flex-shrink: 0;
       transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
     }
+    .more-btn { opacity: 0.32; }
+    .copy-id-btn { opacity: 0; }
+    .thread-item:hover .copy-id-btn,
+    .thread-item.selected .copy-id-btn,
+    .copy-id-btn:focus-visible,
+    .copy-id-btn.copied {
+      opacity: 0.78;
+    }
+    .copy-id-btn:hover { opacity: 1; background: var(--ui); color: var(--tx); }
+    .copy-id-btn.copied { color: var(--ok); opacity: 1; }
     .thread-item:hover .more-btn,
     .thread-item.selected .more-btn,
     .thread-item.ctx-active .more-btn,
@@ -1746,6 +1774,178 @@
       opacity: 1;
     }
     .more-btn:hover { background: var(--ui); color: var(--tx); }
+
+    /* 侧栏调用详情：悬停轻浮卡 + 左键点击行内展开（取代系统默认 title 气泡） */
+    #paneTurnsScroll .m-table tbody tr.turn-row { cursor: pointer; }
+    #paneTurnsScroll .m-table tbody tr.turn-row.expanded td {
+      background: var(--bg-2);
+      border-bottom-color: transparent;
+    }
+    #paneTurnsScroll .m-table tbody tr.turn-detail-row:hover td {
+      background: transparent;
+    }
+    #paneTurnsScroll .m-table tbody tr.turn-detail-row td {
+      padding: 0 2px 8px;
+      white-space: normal;
+      border-bottom: 1px solid var(--ui);
+    }
+    .turn-detail-card {
+      background: var(--bg-2);
+      border: 1px solid var(--ui);
+      border-left: 2px solid var(--accent);
+      border-radius: 5px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .td-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .td-title {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      min-width: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tx);
+    }
+    .td-title-model {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .td-head-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .td-time {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--tx-3);
+      font-variant-numeric: tabular-nums;
+    }
+    .td-copy-btn {
+      border: 1px solid var(--ui-2);
+      background: transparent;
+      color: var(--tx-2);
+      font-family: inherit;
+      font-size: 11px;
+      line-height: 1;
+      padding: 3px 6px;
+      border-radius: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .td-copy-btn:hover { background: var(--ui); color: var(--tx); border-color: var(--ui-3); }
+    .td-copy-btn.copied { color: var(--ok); border-color: var(--ok); }
+    .td-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px 10px;
+    }
+    .td-grid.cols-4 {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px 8px;
+    }
+    .td-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .td-k {
+      font-size: 10.5px;
+      color: var(--tx-3);
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .td-k-pct {
+      font-family: var(--mono);
+      margin-left: 3px;
+    }
+    .td-k-pct.ok { color: var(--ok); }
+    .td-k-pct.warn { color: var(--warn); }
+    .td-v {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--tx);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .td-v.ok { color: var(--ok); font-weight: 600; }
+    .td-v.warn { color: var(--warn); }
+    .td-v.muted { color: var(--tx-2); }
+    .td-hint {
+      font-size: 10.5px;
+      color: var(--tx-3);
+      border-top: 1px solid var(--ui);
+      padding-top: 5px;
+    }
+    .turn-pop {
+      position: fixed;
+      z-index: 110;
+      width: min(264px, calc(100vw - 16px));
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--ui-2);
+      background: var(--bg-2);
+      box-shadow: var(--shadow-pop);
+      pointer-events: none;
+      display: none;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .turn-pop.open { display: flex; }
+    .td-title-wrap {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tx);
+      line-height: 1.38;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+    .td-meta-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      border-top: 1px solid var(--ui);
+      padding-top: 6px;
+    }
+    .td-meta-row {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-size: 11px;
+      line-height: 1.3;
+      min-width: 0;
+    }
+    .td-meta-k {
+      color: var(--tx-3);
+      flex-shrink: 0;
+    }
+    .td-meta-v {
+      font-family: var(--mono);
+      color: var(--tx-2);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
 
     @media (max-width: 899px) {
       .rail-account { flex-wrap: wrap; }
@@ -1987,15 +2187,15 @@
       border-radius: 6px;
     }
     .thread-item.selected {
-      background: var(--ui);
+      background: var(--bg-2);
       border-bottom-color: transparent;
-      box-shadow: inset 0 0 0 1px var(--ui-2);
+      box-shadow: inset 2px 0 0 var(--accent), inset 0 0 0 1px var(--ui);
     }
     .thread-item.selected .thread-title {
       font-weight: 600;
     }
     .thread-item.ctx-active {
-      background: var(--ui);
+      background: var(--bg-2);
       border-bottom-color: transparent;
       box-shadow: inset 0 0 0 1px var(--accent-border);
     }
@@ -2099,7 +2299,7 @@
         </svg>
         <span class="brand-text">
           <h1 class="title">hip-agy-codex</h1>
-          <span id="paneVer" class="ver-tag">0.1.4</span>
+          <span id="paneVer" class="ver-tag">0.1.5</span>
         </span>
       </div>
       <div class="pane-right">
@@ -2125,7 +2325,7 @@
         </button>
         <button type="button" class="pane-tab-btn" role="tab" data-panetab="quick">
           <svg class="pane-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-          <span>快捷设置</span>
+          <span>模型设置</span>
         </button>
       </div>
     </nav>
@@ -2134,12 +2334,12 @@
       <section id="paneThreadsSection" class="pane-threads-section">
         <div class="pane-sec-head">
           <span class="pane-sec-title">对话</span>
-          <button id="btnPaneScope" class="scope-btn" type="button" style="display:none;" title="切换侧栏显示的项目范围"></button>
+          <button id="btnPaneScope" class="scope-btn" type="button" style="display:none;" title="切换项目"></button>
         </div>
         <div id="paneThreadsScroll" class="pane-threads-list thread-list"></div>
       </section>
 
-      <div id="paneSplitter" class="pane-splitter" role="separator" aria-orientation="horizontal" aria-label="拖动调节对话与调用详情高度" title="拖动调节高度，双击恢复默认" tabindex="0"></div>
+      <div id="paneSplitter" class="pane-splitter" role="separator" aria-orientation="horizontal" aria-label="拖动调节对话与调用详情高度" title="拖动调高，双击复位" tabindex="0"></div>
 
       <section class="pane-details-section">
         <div class="pane-sec-head">
@@ -2252,7 +2452,7 @@
           <button id="btnToggleEmail" class="eye-btn" type="button" title="显示账号" aria-label="显示或隐藏账号" style="display:none;"></button>
         </div>
         <div id="railEmailMeta" class="rail-email"></div>
-        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.4</span><span id="railCliMeta"></span></div>
+        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.5</span><span id="railCliMeta"></span></div>
       </div>
     </aside>
 
@@ -2273,13 +2473,22 @@
 
     <div id="errBanner" class="err-banner"></div>
 
-    <!-- 统计：用量统计（统一宽度单列，简洁标题 + ? 悬浮提示 + 右键高亮菜单） -->
+    <!-- 统计：用量统计（统一宽度单列，时间范围筛选 + 一键清空 + 仅本插件会话） -->
     <div id="panel-usage" class="tab-panel" role="tabpanel">
       <section class="section">
         <div class="section-head">
           <div class="title-with-help">
             <h3 class="section-title">总览</h3>
-            <span class="help-tip" data-tip="仅统计经本插件调用的轮次、首字、缓存与消耗">?</span>
+            <span class="help-tip" data-tip="本地统计，仅计本插件调用">?</span>
+          </div>
+          <div class="usage-head-ctrl">
+            <div class="seg seg-sm seg-4" role="group" aria-label="统计时间范围">
+              <button type="button" data-urange="today" class="active">今日</button>
+              <button type="button" data-urange="7d">近 7 天</button>
+              <button type="button" data-urange="30d">近 30 天</button>
+              <button type="button" data-urange="all">全部</button>
+            </div>
+            <button id="btnClearUsage" class="act-btn danger" type="button" title="仅清统计，不删对话">清空记录</button>
           </div>
         </div>
         <div id="usageTotalLine" class="kpi-grid">加载中...</div>
@@ -2296,7 +2505,7 @@
         <div class="section-head">
           <div class="title-with-help">
             <h3 class="section-title">最近会话</h3>
-            <span class="help-tip" data-tip="右键会话可释放锁、归档或删除">?</span>
+            <span class="help-tip" data-tip="本插件未归档会话，右键管理">?</span>
           </div>
         </div>
         <div id="usageThreadsList" class="thread-list"></div>
@@ -2323,7 +2532,7 @@
           <div class="row">
             <div class="row-label">
               <div class="name">默认模型</div>
-              <div class="desc">默认同步本机 config.toml</div>
+              <div class="desc">默认跟随本机配置</div>
             </div>
             <div class="row-ctrl">
               <div id="ddModel" class="dd ctrl-w"></div>
@@ -2341,7 +2550,7 @@
           </div>
 
           <div id="persistentWarn" class="notice">
-            persistent 最长可持续运行 24 小时，日常开发请选 low / medium / high。
+            最长运行 24 小时，日常请选 low / medium / high
           </div>
 
           <div class="row">
@@ -2390,7 +2599,7 @@
           <div class="row">
             <div class="row-label">
               <div class="name">当前版本</div>
-              <div id="updateStatusText" class="desc update-status">v0.1.4</div>
+              <div id="updateStatusText" class="desc update-status">v0.1.5</div>
             </div>
             <div class="row-ctrl">
               <button id="btnCheckUpdate" class="btn link" type="button">检查更新</button>
@@ -2425,7 +2634,7 @@
           <div class="row">
             <div class="row-label">
               <div class="name">审批方式</div>
-              <div class="desc">自动审批由 Codex 风险评审放行</div>
+              <div class="desc">自动评估并放行常规操作</div>
             </div>
             <div class="row-ctrl">
               <div class="seg ctrl-w" role="group" aria-label="审批方式">
@@ -2462,7 +2671,7 @@
             <div class="row">
               <div class="row-label">
                 <div class="name">触发方式</div>
-                <div class="desc">不中断进行中任务，由主 Agent 决定</div>
+                <div class="desc">不中断当前任务</div>
               </div>
               <div class="row-ctrl">
                 <div class="seg ctrl-w" role="group" aria-label="低额度触发方式">
@@ -2526,7 +2735,7 @@
             </label>
           </div>
         </div>
-        <div class="meta-line" style="margin: 0 0 10px;">仅发给 Codex，保存后下轮生效。</div>
+        <div class="meta-line" style="margin: 0 0 10px;">仅发给 Codex，下轮生效</div>
         <textarea id="guardrailsText" spellcheck="false"></textarea>
       </section>
 
@@ -2538,7 +2747,7 @@
           <div class="row">
             <div class="row-label">
               <div class="name">长任务回报间隔</div>
-              <div class="desc">到点先回报进度，后台继续跑</div>
+              <div class="desc">到点回报进度，后台继续</div>
             </div>
             <div class="row-ctrl">
               <div id="ddWait" class="dd ctrl-w"></div>
@@ -2550,8 +2759,10 @@
     </main>
   </div>
 
-  <!-- 全局共享会话右键菜单（释放 / 归档 / 删除二次确认） -->
+  <!-- 全局共享会话右键菜单（复制 ID / 释放 / 归档 / 删除二次确认） -->
   <div id="threadCtxMenu" class="ctx-menu" role="menu" aria-label="会话操作">
+    <button id="ctxCopyId" class="ctx-item" type="button" role="menuitem">复制对话 ID</button>
+    <div class="ctx-sep" aria-hidden="true"></div>
     <button id="ctxClose" class="ctx-item" type="button" role="menuitem">释放会话锁</button>
     <button id="ctxArchive" class="ctx-item" type="button" role="menuitem">归档会话</button>
     <div class="ctx-sep" aria-hidden="true"></div>
@@ -2560,6 +2771,9 @@
 
   <!-- 侧栏项目切换弹出菜单（仅存在多个项目时可用） -->
   <div id="paneScopeMenu" class="ctx-menu" role="menu" aria-label="项目范围"></div>
+
+  <!-- 侧栏调用详情悬停轻浮卡 -->
+  <div id="turnPopover" class="turn-pop" role="tooltip" aria-hidden="true"></div>
 
   <!--__INLINE_SCRIPT__-->
 </body>

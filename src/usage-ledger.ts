@@ -26,6 +26,7 @@ export interface TurnMetricRecord {
 
 export interface ModelUsageStat {
   model: string;
+  effort?: string;
   turns: number;
   inputTokens: number;
   cachedTokens: number;
@@ -47,6 +48,7 @@ export interface ThreadUsageStat {
   cachedTokens: number;
   outputTokens: number;
   totalTokens: number;
+  totalDurationMs: number;
   avgTtftMs: number | null;
   cacheRate: number | null;
   avgTokPerSec: number | null;
@@ -301,16 +303,107 @@ export class UsageLedger {
     return null;
   }
 
+  recentFiltered(opts?: {
+    threadId?: string;
+    threadIds?: Set<string>;
+    project?: string;
+    cwd?: string;
+    model?: string;
+    sinceTs?: number;
+    limit?: number;
+  }): TurnMetricRecord[] {
+    if (opts?.threadIds && opts.threadIds.size === 0) return [];
+    const all = this.ensureLoaded();
+    const filterThread = opts?.threadId?.trim() || "";
+    const filterCwd = opts?.cwd?.trim() || null;
+    const filterProject = opts?.project?.trim() || (filterCwd ? extractProjectName(filterCwd) : null);
+    const filterModel = opts?.model?.trim() || "";
+    const sinceTs =
+      typeof opts?.sinceTs === "number" && Number.isFinite(opts.sinceTs) && opts.sinceTs > 0 ? opts.sinceTs : 0;
+    const cap = Math.max(1, Math.min(200, opts?.limit ?? 200));
+    const out: TurnMetricRecord[] = [];
+    for (let i = all.length - 1; i >= 0 && out.length < cap; i--) {
+      const r = all[i];
+      if (sinceTs > 0 && r.ts < sinceTs) continue;
+      if (filterThread && r.threadId !== filterThread) continue;
+      if (opts?.threadIds && !opts.threadIds.has(r.threadId)) continue;
+      if (!matchesScope(r, filterProject, filterCwd)) continue;
+      if (filterModel && r.model !== filterModel) continue;
+      out.push(r);
+    }
+    return out;
+  }
+
   recentForThread(threadId: string, limit = 200): TurnMetricRecord[] {
     const id = threadId.trim();
     if (!id) return [];
-    const all = this.ensureLoaded();
-    const cap = Math.max(1, Math.min(200, limit));
-    const out: TurnMetricRecord[] = [];
-    for (let i = all.length - 1; i >= 0 && out.length < cap; i--) {
-      if (all[i].threadId === id) out.push(all[i]);
+    return this.recentFiltered({ threadId: id, limit });
+  }
+
+  recentForThreads(threadIds: Set<string>, limit = 200): TurnMetricRecord[] {
+    return this.recentFiltered({ threadIds, limit });
+  }
+
+  clear(): { cleared: number } {
+    const cleared = this.ensureLoaded().length;
+    if (!this.filePath) {
+      this.cache = [];
+      this.lineCount = 0;
+      this.lastStatKey = "";
+      this.lastStatSize = 0;
+      return { cleared };
     }
-    return out;
+    if (!fs.existsSync(this.filePath)) {
+      this.cache = [];
+      this.lineCount = 0;
+      this.lastStatKey = "";
+      this.lastStatSize = 0;
+      return { cleared };
+    }
+    const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    let renamed = false;
+    let lastErr: unknown = null;
+    try {
+      fs.writeFileSync(tmp, "", "utf8");
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          fs.renameSync(tmp, this.filePath);
+          renamed = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < 4) {
+            sleepMs(20 * (attempt + 1));
+            continue;
+          }
+          break;
+        }
+      }
+    } finally {
+      if (!renamed) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }
+    if (!renamed) {
+      throw lastErr instanceof Error ? lastErr : new Error("清空本地用量账本失败");
+    }
+    this.cache = [];
+    this.lineCount = 0;
+    const after = this.getFileStat();
+    // 若清空瞬间另一窗口已写入新记录（size > 0），使 statKey 失效以便下次读取立即同步
+    if (after.size === 0) {
+      this.lastStatKey = after.statKey;
+      this.lastStatSize = 0;
+    } else {
+      this.lastStatKey = "";
+      this.lastStatSize = 0;
+    }
+    return { cleared };
   }
 
   summarize(opts?: {
@@ -318,6 +411,7 @@ export class UsageLedger {
     project?: string;
     cwd?: string;
     model?: string;
+    sinceTs?: number;
     limit?: number;
   }): UsageLedgerSummary {
     const all = this.ensureLoaded();
@@ -325,9 +419,12 @@ export class UsageLedger {
     const filterCwd = opts?.cwd?.trim() || null;
     const filterProject = opts?.project?.trim() || (filterCwd ? extractProjectName(filterCwd) : null);
     const filterModel = opts?.model?.trim() || "";
-    const hasFilter = Boolean(filterThread || filterProject || filterModel);
+    const sinceTs =
+      typeof opts?.sinceTs === "number" && Number.isFinite(opts.sinceTs) && opts.sinceTs > 0 ? opts.sinceTs : 0;
+    const hasFilter = Boolean(filterThread || filterProject || filterCwd || filterModel || sinceTs > 0);
     const filtered = hasFilter
       ? all.filter((r) => {
+          if (sinceTs > 0 && r.ts < sinceTs) return false;
           if (filterThread && r.threadId !== filterThread) return false;
           if (!matchesScope(r, filterProject, filterCwd)) return false;
           if (filterModel && r.model !== filterModel) return false;
@@ -351,7 +448,19 @@ export class UsageLedger {
 
     const modelMap = new Map<
       string,
-      { turns: number; input: number; cached: number; output: number; total: number; genMs: number; speedOut: number; ttftSum: number; ttftCount: number }
+      {
+        model: string;
+        effort: string;
+        turns: number;
+        input: number;
+        cached: number;
+        output: number;
+        total: number;
+        genMs: number;
+        speedOut: number;
+        ttftSum: number;
+        ttftCount: number;
+      }
     >();
     const threadMap = new Map<
       string,
@@ -365,6 +474,7 @@ export class UsageLedger {
         cached: number;
         output: number;
         total: number;
+        totalDurationMs: number;
         genMs: number;
         speedOut: number;
         ttftSum: number;
@@ -388,10 +498,24 @@ export class UsageLedger {
         ttftCount += 1;
       }
 
-      const mKey = r.model || "unknown";
+      const mName = r.model || "unknown";
+      const mEffort = r.effort || "";
+      const mKey = `${mName}\0${mEffort}`;
       let m = modelMap.get(mKey);
       if (!m) {
-        m = { turns: 0, input: 0, cached: 0, output: 0, total: 0, genMs: 0, speedOut: 0, ttftSum: 0, ttftCount: 0 };
+        m = {
+          model: mName,
+          effort: mEffort,
+          turns: 0,
+          input: 0,
+          cached: 0,
+          output: 0,
+          total: 0,
+          genMs: 0,
+          speedOut: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+        };
         modelMap.set(mKey, m);
       }
       m.turns += 1;
@@ -413,13 +537,14 @@ export class UsageLedger {
         t = {
           cwd: r.cwd,
           project: r.project,
-          model: mKey,
-          effort: r.effort || "",
+          model: mName,
+          effort: mEffort,
           turns: 0,
           input: 0,
           cached: 0,
           output: 0,
           total: 0,
+          totalDurationMs: 0,
           genMs: 0,
           speedOut: 0,
           ttftSum: 0,
@@ -431,12 +556,13 @@ export class UsageLedger {
       t.turns += 1;
       if (r.cwd) t.cwd = r.cwd;
       if (r.project) t.project = r.project;
-      if (mKey && mKey !== "unknown") t.model = mKey;
-      if (r.effort) t.effort = r.effort;
+      if (mName && mName !== "unknown") t.model = mName;
+      if (mEffort) t.effort = mEffort;
       t.input += r.inputTokens;
       t.cached += r.cachedTokens;
       t.output += r.outputTokens;
       t.total += r.totalTokens;
+      if (r.durationMs > 0) t.totalDurationMs += r.durationMs;
       if (r.outputTokens > 0 && r.genMs > 0) {
         t.speedOut += r.outputTokens;
         t.genMs += r.genMs;
@@ -448,9 +574,10 @@ export class UsageLedger {
       if (r.ts >= t.lastTs) t.lastTs = r.ts;
     }
 
-    const byModel: ModelUsageStat[] = [...modelMap.entries()]
-      .map(([model, m]) => ({
-        model,
+    const byModel: ModelUsageStat[] = [...modelMap.values()]
+      .map((m) => ({
+        model: m.model,
+        ...(m.effort ? { effort: m.effort } : {}),
         turns: m.turns,
         inputTokens: m.input,
         cachedTokens: m.cached,
@@ -474,6 +601,7 @@ export class UsageLedger {
         cachedTokens: t.cached,
         outputTokens: t.output,
         totalTokens: t.total,
+        totalDurationMs: t.totalDurationMs,
         avgTtftMs: t.ttftCount > 0 ? Math.round(t.ttftSum / t.ttftCount) : null,
         cacheRate: computeCacheRate(t.cached, t.input),
         avgTokPerSec: computeAvgTokPerSec(t.speedOut, t.genMs),

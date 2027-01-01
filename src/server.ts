@@ -378,7 +378,10 @@ server.registerTool(
   async () => {
     // 毫秒级返回本地快照，剔除面板未用大字段，避免打开面板时同步起子进程/查外网导致卡在「正在加载」
     const state = service.getPanelStateFast();
-    const monitor = toPanelMonitorPayload(service.getMonitorStateFast({ limit: 200 }), true);
+    const monitor = toPanelMonitorPayload(
+      service.getMonitorStateFast({ limit: 200, pluginOnly: true, activeThreadsOnly: true }),
+      true
+    );
     return {
       content: [
         {
@@ -407,6 +410,9 @@ server.registerTool(
       currentOnly: z.boolean().optional(),
       project: z.string().optional(),
       cwd: z.string().optional(),
+      sinceTs: z.number().nonnegative().optional(),
+      activeThreadsOnly: z.boolean().optional(),
+      pluginOnly: z.boolean().optional(),
       lightweight: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -423,6 +429,9 @@ server.registerTool(
       currentOnly: Boolean(args?.currentOnly),
       project: args?.project,
       cwd: args?.cwd,
+      sinceTs: args?.sinceTs,
+      activeThreadsOnly: Boolean(args?.activeThreadsOnly),
+      pluginOnly: Boolean(args?.pluginOnly),
     };
     const [state, rawMonitor] = await Promise.all([
       service.getPanelState({ lightweight: Boolean(args?.lightweight), connectError }),
@@ -452,6 +461,9 @@ server.registerTool(
       cwd: z.string().optional(),
       currentOnly: z.boolean().optional(),
       model: z.string().optional(),
+      sinceTs: z.number().nonnegative().optional(),
+      activeThreadsOnly: z.boolean().optional(),
+      pluginOnly: z.boolean().optional(),
       limit: z.number().int().min(1).max(200).optional(),
       includeRecent: z.boolean().optional(),
       recentOnly: z.boolean().optional(),
@@ -462,7 +474,21 @@ server.registerTool(
   async (args) => {
     try {
       if (args?.recentOnly && args.threadId) {
-        const recent = service.ledger.recentForThread(args.threadId, args.limit ?? 200);
+        let filterProject = args.project === "__all__" ? undefined : args.project;
+        let filterCwd = args.project === "__all__" ? undefined : args.cwd;
+        if (args.currentOnly && !filterCwd && !filterProject && args.project !== "__all__") {
+          const resolved = service.resolveWorkspaceScope();
+          filterCwd = resolved.cwd ?? undefined;
+          filterProject = resolved.project ?? undefined;
+        }
+        const recent = service.ledger.recentFiltered({
+          threadId: args.threadId,
+          project: filterProject,
+          cwd: filterCwd,
+          model: args.model,
+          sinceTs: args.sinceTs,
+          limit: args.limit ?? 200,
+        });
         return {
           content: [{ type: "text" as const, text: "ok" }],
           structuredContent: { usage: { recent } },
@@ -475,6 +501,9 @@ server.registerTool(
         cwd: args?.cwd,
         currentOnly: Boolean(args?.currentOnly),
         model: args?.model,
+        sinceTs: args?.sinceTs,
+        activeThreadsOnly: Boolean(args?.activeThreadsOnly),
+        pluginOnly: Boolean(args?.pluginOnly),
         limit: includeRecent ? (args?.limit ?? 80) : 1,
       });
       const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
@@ -505,6 +534,9 @@ server.registerTool(
       currentOnly: z.boolean().optional(),
       project: z.string().optional(),
       cwd: z.string().optional(),
+      sinceTs: z.number().nonnegative().optional(),
+      activeThreadsOnly: z.boolean().optional(),
+      pluginOnly: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -518,6 +550,9 @@ server.registerTool(
           currentOnly: Boolean(args?.currentOnly),
           project: args?.project,
           cwd: args?.cwd,
+          sinceTs: args?.sinceTs,
+          activeThreadsOnly: Boolean(args?.activeThreadsOnly),
+          pluginOnly: Boolean(args?.pluginOnly),
         })
         .catch(() => null);
       const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
@@ -525,6 +560,42 @@ server.registerTool(
         content: [{ type: "text" as const, text: "ok" }],
         structuredContent: {
           ...res,
+          ...(monitor ? { monitor } : {}),
+        } as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return toErrorResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  "app_clear_usage",
+  {
+    title: "Clear local usage ledger",
+    description: "App-only: clear local plugin usage statistics without touching Codex thread history.",
+    inputSchema: {
+      sinceTs: z.number().nonnegative().optional(),
+      pluginOnly: z.boolean().optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async (args) => {
+    try {
+      const { cleared } = service.ledger.clear();
+      const rawMonitor = await service
+        .getMonitorState({
+          limit: 1,
+          sinceTs: args?.sinceTs,
+          pluginOnly: args?.pluginOnly !== false,
+        })
+        .catch(() => service.getMonitorStateFast({ limit: 1, sinceTs: args?.sinceTs, pluginOnly: args?.pluginOnly !== false }));
+      const monitor = toPanelMonitorPayload(rawMonitor, false);
+      return {
+        content: [{ type: "text" as const, text: "cleared" }],
+        structuredContent: {
+          ok: true,
+          cleared,
           ...(monitor ? { monitor } : {}),
         } as unknown as Record<string, unknown>,
       };

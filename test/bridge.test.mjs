@@ -73,7 +73,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(init.serverInfo.name, "hip-agy-codex");
     client.notify("notifications/initialized", {});
 
-    // 1. 验证工具列表与可见性隔离（6 个去重模型工具 + 7 个 app-only 工具）
+    // 1. 验证工具列表与可见性隔离（6 个去重模型工具 + 8 个 app-only 工具）
     const toolsRes = await client.request("tools/list", {});
     const tools = toolsRes.tools;
     const byName = new Map(tools.map((t) => [t.name, t]));
@@ -83,6 +83,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
       "app_get_settings",
       "app_get_monitor",
       "app_manage_thread",
+      "app_clear_usage",
       "app_save_settings",
       "app_reset_guardrails",
       "app_check_update",
@@ -1282,5 +1283,171 @@ test("bridge service regression checks", async (t) => {
     assert.equal(cachedQ.windows.length, 2);
     assert.equal(cachedQ.windows[0].remainingPercent, 70);
     assert.equal(cachedQ.windows[1].remainingPercent, 55);
+  });
+
+  await t.test("activeThreadsOnly aligns pane turns, pluginOnly filters native threads, sinceTs & clear work across readers", async () => {
+    const dir = path.join(tmpDir, "ledger-usage-scope");
+    const svc = new CodexBridgeService(new ConfigStore(dir));
+    const peerLedger = new UsageLedger(dir);
+    const proj = path.join(tmpDir, "proj-clean");
+    svc.setHostRoots([proj]);
+    svc.client.isRunning = () => true;
+
+    const now = Date.now();
+    const tenDaysAgo = now - 10 * 86_400_000;
+    const mkRec = (threadId, turnId, ts, totalTokens) => ({
+      ts,
+      threadId,
+      turnId,
+      cwd: proj,
+      project: "proj-clean",
+      model: "gpt-6.3-astra",
+      effort: "medium",
+      status: "completed",
+      durationMs: 1000,
+      ttftMs: 200,
+      genMs: 800,
+      inputTokens: Math.round(totalTokens * 0.8),
+      cachedTokens: Math.round(totalTokens * 0.6),
+      outputTokens: Math.round(totalTokens * 0.2),
+      totalTokens,
+      cacheRate: 75,
+      tokPerSec: 40,
+    });
+
+    // t-archived 已归档（不在 thread/list 中），t-old 10 天前未归档，t-today 今日未归档，t-native 为 Codex 原生会话
+    svc.ledger.record(mkRec("t-archived", "turn-arch", now - 3600_000, 3000));
+    svc.ledger.record({ ...mkRec("t-old", "turn-old", tenDaysAgo, 2000), effort: "high", durationMs: 4200 });
+    svc.ledger.record({ ...mkRec("t-today", "turn-today", now - 60_000, 1000), effort: "medium", durationMs: 1800 });
+
+    const nativeProj = path.join(tmpDir, "native-desktop-proj");
+    svc.rpc = async (method) => {
+      if (method === "thread/list") {
+        return {
+          data: [
+            { id: "t-today", cwd: proj, name: "今日插件对话", updatedAt: Math.floor(now / 1000) },
+            { id: "t-old", cwd: proj, name: "十天前插件对话", updatedAt: Math.floor(tenDaysAgo / 1000) },
+            { id: "t-native", cwd: proj, name: "Codex 原生对话", updatedAt: Math.floor(now / 1000) },
+            { id: "t-native-other", cwd: nativeProj, name: "原生其他项目", updatedAt: Math.floor(now / 1000) },
+          ],
+        };
+      }
+      return { data: [] };
+    };
+
+    // 1) 侧栏 activeThreadsOnly + pluginOnly：排除原生对话与原生项目，只保留上方未归档插件对话的调用详情（排除已归档 t-archived）
+    const paneMon = await svc.getMonitorState({ currentOnly: true, activeThreadsOnly: true, pluginOnly: true, limit: 200 });
+    assert.deepEqual(paneMon.threads.map((r) => r.threadId), ["t-today", "t-old"]);
+    assert.deepEqual(paneMon.usage.recent.map((r) => r.threadId), ["t-today", "t-old"]);
+    assert.equal(paneMon.threads[0].totalDurationMs, 1800);
+    assert.ok(!paneMon.projects.includes("native-desktop-proj"));
+
+    // 2) 主界面 pluginOnly=true + 近 7 天：排除 Codex 原生对话 t-native，且按时间范围只返回 t-today（不污染侧栏缓存）
+    const weekSince = now - 7 * 86_400_000;
+    const global7d = await svc.getMonitorState({ pluginOnly: true, sinceTs: weekSince, limit: 1 });
+    assert.equal(global7d.pluginOnly, true);
+    assert.equal(global7d.usage.totals.turns, 2); // t-archived + t-today 均在 7 天内
+    assert.equal(global7d.usage.totals.totalTokens, 4000);
+    assert.deepEqual(global7d.threads.map((x) => x.threadId), ["t-today"]);
+    assert.equal(global7d.threads[0].totalTokens, 1000);
+    assert.equal(global7d.threads[0].totalDurationMs, 1800);
+
+    // 侧栏快开缓存仍保留远端原生对话（未被主界面 pluginOnly 污染）
+    const fastAll = svc.getMonitorStateFast({ currentOnly: true });
+    assert.ok(fastAll.threads.some((x) => x.threadId === "t-native"));
+
+    // 3) 全部时间范围下 pluginOnly=true 按 (model, effort) 拆分模型用量，并返回全部插件未归档会话
+    const globalAll = await svc.getMonitorState({ pluginOnly: true, limit: 1 });
+    assert.equal(globalAll.usage.totals.turns, 3);
+    assert.deepEqual(globalAll.threads.map((x) => x.threadId), ["t-today", "t-old"]);
+    assert.deepEqual(
+      globalAll.usage.byModel.map((m) => `${m.model}:${m.effort}:${m.totalTokens}`),
+      ["gpt-6.3-astra:medium:4000", "gpt-6.3-astra:high:2000"]
+    );
+
+    // 4) clear() 原子清空本地账本，跨实例同步可见；Fast 快照不得残留旧 turns/tokens
+    const res = svc.ledger.clear();
+    assert.equal(res.cleared, 3);
+    assert.equal(svc.ledger.summarize().totals.turns, 0);
+    assert.equal(peerLedger.summarize().totals.turns, 0);
+    const fastAfterClear = svc.getMonitorStateFast({ currentOnly: true });
+    assert.ok(fastAfterClear.threads.every((x) => x.turns === 0 && x.totalTokens === 0));
+    const afterClear = await svc.getMonitorState({ pluginOnly: true, limit: 1 });
+    assert.equal(afterClear.usage.totals.turns, 0);
+    assert.deepEqual(afterClear.threads, []);
+
+    // 5) activeThreadsOnly 严格保留 cwd、sinceTs 与 threadId 过滤（跨目录续聊不泄露，且不会混入其他已加载线程）
+    const otherProj = path.join(tmpDir, "proj-other");
+    svc.ledger.record({ ...mkRec("t-cross", "turn-e", now - 5000, 500), cwd: otherProj, project: "proj-other" });
+    svc.ledger.record({ ...mkRec("t-cross", "turn-d1", now - 3000, 600), cwd: proj, project: "proj-clean" });
+    svc.ledger.record({ ...mkRec("t-cross", "turn-d2", now - 1000, 700), cwd: proj, project: "proj-clean" });
+    svc.ledger.record({ ...mkRec("t-other-loaded", "turn-other", now - 500, 400), cwd: proj, project: "proj-clean" });
+    svc.state.getOrCreate("t-other-loaded", { loaded: true, cwd: proj });
+    const allRows = [
+      ...Array.from({ length: 105 }, (_, i) => ({ id: `nat-${i}`, cwd: proj, updatedAt: Math.floor(now / 1000) - i })),
+      { id: "t-cross", cwd: proj, name: "第106条插件对话", updatedAt: Math.floor(now / 1000) - 200 },
+    ];
+    svc.rpc = async (method, params) => {
+      if (method === "thread/list") {
+        if (Array.isArray(params?.includedThreadIds)) {
+          const allow = new Set(params.includedThreadIds);
+          return { data: allRows.filter((r) => allow.has(r.id)), nextCursor: null };
+        }
+        const offset = params?.cursor ? Number(params.cursor) : 0;
+        const lim = params?.limit ?? 25;
+        const slice = allRows.slice(offset, offset + lim);
+        return { data: slice, nextCursor: offset + lim < allRows.length ? String(offset + lim) : null };
+      }
+      return { data: [] };
+    };
+    // 6) pluginOnly 通过 includedThreadIds 穿透 105 条原生对话找到第 106 条插件对话，且 threadId 过滤不混入 t-other-loaded，同时保留进 Fast 缓存
+    const paged = await svc.getMonitorState({
+      currentOnly: true,
+      pluginOnly: true,
+      activeThreadsOnly: true,
+      threadId: "t-cross",
+      sinceTs: now - 2000,
+      limit: 200,
+    });
+    assert.ok(paged.threads.some((x) => x.threadId === "t-cross"));
+    assert.deepEqual(paged.usage.recent.map((r) => r.turnId), ["turn-d2"]);
+    assert.ok(svc.getMonitorStateFast({ currentOnly: true, pluginOnly: true }).threads.some((x) => x.threadId === "t-cross"));
+
+    // 7) 收到 thread/archived 通知后立刻移出跟踪与远端缓存，同时保留账本统计
+    svc.state.getOrCreate("t-cross", { loaded: true, cwd: proj });
+    svc.state.handleNotification("thread/archived", { threadId: "t-cross" });
+    assert.equal(svc.state.get("t-cross"), undefined);
+    assert.ok(!svc.getMonitorStateFast({ currentOnly: true }).threads.some((x) => x.threadId === "t-cross"));
+    assert.equal(svc.ledger.summarize({ threadId: "t-cross" }).totals.turns, 3);
+  });
+
+  await t.test("UsageLedger.clear throws on disk rename error without dropping memory cache", (t) => {
+    const dir = path.join(tmpDir, "ledger-clear-fail");
+    const ledger = new UsageLedger(dir);
+    ledger.record({
+      ts: Date.now(),
+      threadId: "t-keep",
+      turnId: "turn-keep",
+      cwd: rootDir,
+      project: "agy-Codex",
+      model: "gpt-6.3-astra",
+      status: "completed",
+      durationMs: 100,
+      ttftMs: 20,
+      genMs: 80,
+      inputTokens: 10,
+      cachedTokens: 0,
+      outputTokens: 2,
+      totalTokens: 12,
+      cacheRate: 0,
+      tokPerSec: 25,
+    });
+    t.mock.method(fs, "renameSync", () => {
+      const err = new Error("busy");
+      err.code = "EBUSY";
+      throw err;
+    });
+    assert.throws(() => ledger.clear(), /busy/);
+    assert.equal(ledger.summarize().totals.turns, 1);
   });
 });

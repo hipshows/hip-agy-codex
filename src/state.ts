@@ -409,13 +409,13 @@ export class ThreadStateManager {
         break;
       }
 
-      case "thread/closed":
-      case "thread/archived": {
+      case "thread/closed": {
         this.markUnloaded(threadId);
         this.notifyWaiters(threadId);
         break;
       }
 
+      case "thread/archived":
       case "thread/deleted": {
         this.remove(threadId);
         this.onThreadDeleted?.(threadId);
