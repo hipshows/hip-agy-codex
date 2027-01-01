@@ -42,14 +42,12 @@ interface QuotaSnapshot {
   lifetimeTokens?: number | null;
   sessionTokens?: { input: number; cached: number; output: number; total: number };
   quotaGuard?: {
-    enabled: boolean;
-    mode: "warn" | "block";
     threshold5h: number;
     thresholdWeekly: number;
   };
   quotaAlert?: {
     triggered: boolean;
-    mode: "warn" | "block";
+    mode: "warn";
     message: string;
   };
 }
@@ -64,8 +62,6 @@ interface CodexControlConfig {
   approvalsReviewer: "auto_review" | "user";
   guardrailsEnabled: boolean;
   guardrailsText: string;
-  quotaGuardEnabled: boolean;
-  quotaGuardMode: "warn" | "block";
   quota5hMinRemainingPercent: number;
   quotaWeeklyMinRemainingPercent: number;
   defaultWaitSeconds: number;
@@ -416,13 +412,9 @@ const elQuotaList = $<HTMLDivElement>("quotaList");
 const elQuotaFoot = $<HTMLDivElement>("quotaFoot");
 const elPersistentWarn = $<HTMLDivElement>("persistentWarn");
 const elDeleteCloseWarn = $<HTMLDivElement>("deleteCloseWarn");
-const elQuotaGuardEnabled = $<HTMLInputElement>("quotaGuardEnabled");
-const elGuardBody = $<HTMLDivElement>("guardBody");
 const elRowQuota5h = $<HTMLDivElement>("rowQuota5h");
-const elDescQuota5h = $<HTMLDivElement>("descQuota5h");
 const elQuota5hInput = $<HTMLInputElement>("quota5hInput");
 const elRowQuotaWeekly = $<HTMLDivElement>("rowQuotaWeekly");
-const elDescQuotaWeekly = $<HTMLDivElement>("descQuotaWeekly");
 const elQuotaWeeklyInput = $<HTMLInputElement>("quotaWeeklyInput");
 const elSkillText = $<HTMLTextAreaElement>("skillText");
 const elGuardrailsEnabled = $<HTMLInputElement>("guardrailsEnabled");
@@ -430,7 +422,7 @@ const elGuardrailsText = $<HTMLTextAreaElement>("guardrailsText");
 const elAutoUpdateEnabled = $<HTMLInputElement>("autoUpdateEnabled");
 const elEnvList = $<HTMLDivElement>("envList");
 const elTabUpdateDot = $<HTMLSpanElement>("tabUpdateDot");
-const elUpdateStatusText = $<HTMLDivElement>("updateStatusText");
+const elUpdateStatusText = $<HTMLSpanElement>("updateStatusText");
 const btnCheckUpdate = $<HTMLButtonElement>("btnCheckUpdate");
 const btnApplyUpdate = $<HTMLButtonElement>("btnApplyUpdate");
 const elToast = $<HTMLSpanElement>("toast");
@@ -485,8 +477,8 @@ const quickVerbosityButtons = Array.from(document.querySelectorAll<HTMLButtonEle
 const tierButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-tier]"));
 const quickTierButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-qtier]"));
 const reviewerButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-reviewer]"));
-const qmodeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-qmode]"));
 const closeActionButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-closeaction]"));
+const steppers = Array.from(document.querySelectorAll<HTMLDivElement>(".stepper"));
 const presetGroups = Array.from(document.querySelectorAll<HTMLDivElement>(".preset-group"));
 
 if (/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)) {
@@ -524,14 +516,13 @@ let activePaneTab: "main" | "quick" = "main";
 let activeVerbosity: "low" | "medium" | "high" = "medium";
 let activeTier: "default" | "priority" = "default";
 let activeReviewer: "auto_review" | "user" = "auto_review";
-let activeQuotaMode: "warn" | "block" = "warn";
 let activeCloseThreadAction: "keep" | "archive" | "delete" = "keep";
 let rawPlan = "";
 let rawPlanKey = "";
 let rawEmail = "";
 let rawVersion = "";
 let rawPlatform = "";
-let showEmail = false; // 默认隐藏账号邮箱
+let showEmail = true; // 默认显示账号邮箱，可手动切换隐藏
 let autoCheckStarted = false;
 let hydrateTriggered = false;
 let hasHydratedOnce = false;
@@ -581,8 +572,6 @@ function collectFormPayload() {
     approvalsReviewer: activeReviewer,
     approvalPolicy: ddPolicy.getValue() as CodexControlConfig["approvalPolicy"],
     sandbox: ddSandbox.getValue() as CodexControlConfig["sandbox"],
-    quotaGuardEnabled: elQuotaGuardEnabled.checked,
-    quotaGuardMode: activeQuotaMode,
     quota5hMinRemainingPercent: readNum(elQuota5hInput),
     quotaWeeklyMinRemainingPercent: readNum(elQuotaWeeklyInput),
     guardrailsEnabled: elGuardrailsEnabled.checked,
@@ -609,8 +598,6 @@ function isFormDirty(): boolean {
     f.approvalsReviewer !== (currentConfig.approvalsReviewer === "user" ? "user" : "auto_review") ||
     f.approvalPolicy !== (currentConfig.approvalPolicy || "on-request") ||
     f.sandbox !== (currentConfig.sandbox || "workspace-write") ||
-    f.quotaGuardEnabled !== Boolean(currentConfig.quotaGuardEnabled) ||
-    f.quotaGuardMode !== (currentConfig.quotaGuardMode === "block" ? "block" : "warn") ||
     f.quota5hMinRemainingPercent !== (currentConfig.quota5hMinRemainingPercent ?? 5) ||
     f.quotaWeeklyMinRemainingPercent !== (currentConfig.quotaWeeklyMinRemainingPercent ?? 5) ||
     f.guardrailsEnabled !== Boolean(currentConfig.guardrailsEnabled) ||
@@ -628,7 +615,9 @@ function updateDeleteCloseWarning() {
 
 function syncDirtyState() {
   formEditedSeq += 1;
-  if (isFormDirty()) {
+  const dirty = isFormDirty();
+  btnSave.classList.toggle("dirty", dirty);
+  if (dirty) {
     setToast("有未保存修改", "warn");
   } else {
     setToast("已同步", "");
@@ -1321,7 +1310,7 @@ btnCtxDelete.addEventListener("click", (e) => {
 
 function renderPaneQuotaBars(
   quota: QuotaSnapshot | null,
-  guardPreview?: { enabled: boolean; mode: "warn" | "block"; threshold5h: number; thresholdWeekly: number }
+  guardPreview?: { threshold5h: number; thresholdWeekly: number }
 ) {
   elPaneQuotaBars.innerHTML = "";
   if (!quota || quota.windows.length === 0) {
@@ -1332,14 +1321,13 @@ function renderPaneQuotaBars(
   elPaneQuotaBars.classList.remove("empty");
   elPaneQuotaBars.classList.toggle("two-col", quota.windows.length >= 2);
 
-  const guard = guardPreview ?? quota.quotaGuard ?? { enabled: false, mode: "warn", threshold5h: 0, thresholdWeekly: 0 };
+  const guard = guardPreview ?? quota.quotaGuard ?? { threshold5h: 0, thresholdWeekly: 0 };
 
   for (const w of quota.windows) {
-    const th = guard.enabled
-      ? w.key === "5h" || (w.windowMins !== null && w.windowMins <= 720)
+    const th =
+      w.key === "5h" || (w.windowMins !== null && w.windowMins <= 720)
         ? guard.threshold5h
-        : guard.thresholdWeekly
-      : 0;
+        : guard.thresholdWeekly;
     const health =
       w.remainingPercent <= Math.max(10, th)
         ? "err"
@@ -2456,12 +2444,10 @@ function syncQuotaWindowAvailability() {
   elRowQuota5h.style.display = show5h ? "" : "none";
   elRowQuota5h.classList.remove("row-disabled");
   elQuota5hInput.disabled = !show5h;
-  elDescQuota5h.textContent = "填 0 不监控";
 
   elRowQuotaWeekly.style.display = showWeekly ? "" : "none";
   elRowQuotaWeekly.classList.remove("row-disabled");
   elQuotaWeeklyInput.disabled = !showWeekly;
-  elDescQuotaWeekly.textContent = "填 0 不监控";
 }
 
 function renderEnvironment(items?: EnvironmentCheckItem[], platform?: string) {
@@ -2509,21 +2495,29 @@ function renderEnvironment(items?: EnvironmentCheckItem[], platform?: string) {
 }
 
 function syncQuotaGuardUI() {
-  const enabled = elQuotaGuardEnabled.checked;
-  elGuardBody.classList.toggle("disabled", !enabled);
   syncQuotaWindowAvailability();
   const v5h = readNum(elQuota5hInput);
   const vWk = readNum(elQuotaWeeklyInput);
+
+  for (const stp of steppers) {
+    const target = stp.dataset.for;
+    const curVal = target === "5h" ? v5h : vWk;
+    const rowDisabled = target === "5h" ? elQuota5hInput.disabled : elQuotaWeeklyInput.disabled;
+    for (const btn of Array.from(stp.querySelectorAll<HTMLButtonElement>(".step-btn"))) {
+      const delta = Number(btn.dataset.step) || 0;
+      btn.disabled = rowDisabled || (delta < 0 && curVal <= 0) || (delta > 0 && curVal >= 99);
+    }
+  }
 
   for (const grp of presetGroups) {
     const target = grp.dataset.for;
     const curVal = target === "5h" ? v5h : vWk;
     for (const btn of Array.from(grp.querySelectorAll<HTMLButtonElement>(".preset"))) {
-      btn.classList.toggle("active", enabled && Number(btn.dataset.pct) === curVal);
+      btn.classList.toggle("active", Number(btn.dataset.pct) === curVal);
     }
   }
   if (lastQuota) {
-    const guardPreview = { enabled, mode: activeQuotaMode, threshold5h: v5h, thresholdWeekly: vWk };
+    const guardPreview = { threshold5h: v5h, thresholdWeekly: vWk };
     renderQuota(lastQuota, guardPreview);
     renderPaneQuotaBars(lastQuota, guardPreview);
   } else {
@@ -2576,7 +2570,7 @@ function rebuildEffortOptions(selectedModelId: string, selectedEffort: string) {
 
 function renderQuota(
   quota: QuotaSnapshot | null,
-  guardPreview?: { enabled: boolean; mode: "warn" | "block"; threshold5h: number; thresholdWeekly: number }
+  guardPreview?: { threshold5h: number; thresholdWeekly: number }
 ) {
   elQuotaList.innerHTML = "";
   elQuotaFoot.innerHTML = "";
@@ -2592,17 +2586,20 @@ function renderQuota(
   }
   elQuotaList.classList.toggle("two-col", quota.windows.length >= 2);
 
-  const guard = guardPreview ?? quota.quotaGuard ?? { enabled: false, mode: "warn", threshold5h: 0, thresholdWeekly: 0 };
+  const guard = guardPreview ?? quota.quotaGuard ?? { threshold5h: 0, thresholdWeekly: 0 };
+  const activeThresholds: string[] = [];
 
   for (const w of quota.windows) {
     const row = document.createElement("div");
     row.className = "quota-row";
 
-    const th = guard.enabled
-      ? w.key === "5h" || (w.windowMins !== null && w.windowMins <= 720)
+    const th =
+      w.key === "5h" || (w.windowMins !== null && w.windowMins <= 720)
         ? guard.threshold5h
-        : guard.thresholdWeekly
-      : 0;
+        : guard.thresholdWeekly;
+    if (th > 0) {
+      activeThresholds.push(`${w.label} ≤ ${th}%`);
+    }
 
     const health =
       w.remainingPercent <= Math.max(10, th)
@@ -2644,9 +2641,9 @@ function renderQuota(
 
     if (th > 0) {
       const cut = document.createElement("div");
-      cut.className = `bar-cut${guard.mode === "block" ? " block" : ""}`;
+      cut.className = "bar-cut";
       cut.style.left = `${Math.max(1, Math.min(99, 100 - th))}%`;
-      cut.title = `${guard.mode === "block" ? "拦截线" : "提醒线"}：剩余 ${th}%`;
+      cut.title = `提醒线：剩余 ${th}%`;
       bar.appendChild(cut);
     }
 
@@ -2655,19 +2652,11 @@ function renderQuota(
     elQuotaList.appendChild(row);
   }
 
-  const foot: string[] = [];
-  if (guard.enabled) {
-    const modeTxt = guard.mode === "block" ? "阻止新任务" : "提醒主 Agent";
-    foot.push(`低额度：${modeTxt}`);
-  }
-
-  if (foot.length > 0) {
+  if (activeThresholds.length > 0) {
     elQuotaFoot.style.display = "flex";
-    for (const text of foot) {
-      const s = document.createElement("span");
-      s.textContent = text;
-      elQuotaFoot.appendChild(s);
-    }
+    const s = document.createElement("span");
+    s.textContent = `低额度提醒：${activeThresholds.join(" · ")}`;
+    elQuotaFoot.appendChild(s);
   }
 }
 
@@ -2695,12 +2684,12 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   lastPaneQuotaSig = "";
   lastQuota = state.account?.quota ?? null;
 
-  const pluginVer = state.pluginVersion || "0.1.6";
+  const pluginVer = state.pluginVersion || "0.1.7";
   elPluginVer.textContent = pluginVer;
   elPaneVer.textContent = pluginVer;
   if (!btnApplyUpdate.dataset.version) {
     elUpdateStatusText.textContent = `v${pluginVer}`;
-    elUpdateStatusText.className = "desc update-status";
+    elUpdateStatusText.className = "update-status";
   }
   if (state.platform) rawPlatform = state.platform;
   if (!state.hydrating || (state.environment && state.environment.length > 0)) {
@@ -2813,9 +2802,6 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
     ddSandbox.setValue(state.config.sandbox || "workspace-write", false);
     ddPolicy.setValue(state.config.approvalPolicy || "on-request", false);
 
-    elQuotaGuardEnabled.checked = Boolean(state.config.quotaGuardEnabled);
-    activeQuotaMode = state.config.quotaGuardMode === "block" ? "block" : "warn";
-    setSegmented(qmodeButtons, "qmode", activeQuotaMode);
     elQuota5hInput.value = String(state.config.quota5hMinRemainingPercent ?? 5);
     elQuotaWeeklyInput.value = String(state.config.quotaWeeklyMinRemainingPercent ?? 5);
 
@@ -2838,6 +2824,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
       : [...WAIT_PRESETS, { value: waitVal, label: `每 ${waitVal} 秒回报进度`, tag: "自定义" }];
     ddWait.setOptions(waitOpts, waitVal);
     elAutoUpdateEnabled.checked = Boolean(state.config.autoUpdate);
+    btnSave.classList.remove("dirty");
   }
   syncQuotaGuardUI();
 
@@ -2870,7 +2857,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   }
 }
 
-const app = new App({ name: "hip-agy-codex", version: "0.1.6" }, {});
+const app = new App({ name: "hip-agy-codex", version: "0.1.7" }, {});
 
 function inferThemeFromColor(colorStr?: string): "dark" | "light" | null {
   if (!colorStr) return null;
@@ -3045,7 +3032,9 @@ async function saveSettings() {
     }
     syncQuotaGuardUI();
     updateDeleteCloseWarning();
-    if (isFormDirty()) {
+    const stillDirty = isFormDirty();
+    btnSave.classList.toggle("dirty", stillDirty);
+    if (stillDirty) {
       setToast("有未保存修改", "warn");
     } else {
       setToast("已保存并生效", "ok");
@@ -3069,7 +3058,9 @@ async function resetSkill() {
     configMutationSeq += 1;
     currentSkillText = sc.skillText.replace(/\r\n/g, "\n");
     elSkillText.value = currentSkillText;
-    if (isFormDirty()) {
+    const stillDirty = isFormDirty();
+    btnSave.classList.toggle("dirty", stillDirty);
+    if (stillDirty) {
       setToast("已恢复默认技能手册（尚有其他未保存修改）", "warn");
     } else {
       setToast("已恢复默认技能手册", "ok");
@@ -3096,7 +3087,9 @@ async function resetGuardrails() {
     elGuardrailsEnabled.checked = sc.config.guardrailsEnabled;
     elGuardrailsText.value = sc.config.guardrailsText;
     elGuardrailsText.classList.toggle("inactive", !sc.config.guardrailsEnabled);
-    if (isFormDirty()) {
+    const stillDirty = isFormDirty();
+    btnSave.classList.toggle("dirty", stillDirty);
+    if (stillDirty) {
       setToast("已恢复默认提示词（尚有其他未保存修改）", "warn");
     } else {
       setToast("已恢复默认提示词", "ok");
@@ -3109,11 +3102,13 @@ async function resetGuardrails() {
 }
 
 elSkillText.addEventListener("input", syncDirtyState);
+elSkillText.addEventListener("change", syncDirtyState);
 elGuardrailsEnabled.addEventListener("change", () => {
   elGuardrailsText.classList.toggle("inactive", !elGuardrailsEnabled.checked);
   syncDirtyState();
 });
 elGuardrailsText.addEventListener("input", syncDirtyState);
+elGuardrailsText.addEventListener("change", syncDirtyState);
 elAutoUpdateEnabled.addEventListener("change", syncDirtyState);
 
 for (const btn of closeActionButtons) {
@@ -3126,18 +3121,42 @@ for (const btn of closeActionButtons) {
   });
 }
 
-elQuotaGuardEnabled.addEventListener("change", () => {
+function updateQuotaThreshold(target: "5h" | "weekly", rawValue: number, normalizeInput = true) {
+  const input = target === "5h" ? elQuota5hInput : elQuotaWeeklyInput;
+  const clamped = Math.max(0, Math.min(99, Math.round(Number.isFinite(rawValue) ? rawValue : 0)));
+  if (normalizeInput) {
+    input.value = String(clamped);
+  }
   syncQuotaGuardUI();
   syncDirtyState();
-});
-elQuota5hInput.addEventListener("input", () => {
-  syncQuotaGuardUI();
-  syncDirtyState();
-});
-elQuotaWeeklyInput.addEventListener("input", () => {
-  syncQuotaGuardUI();
-  syncDirtyState();
-});
+}
+
+for (const [target, input] of [
+  ["5h", elQuota5hInput],
+  ["weekly", elQuotaWeeklyInput],
+] as const) {
+  input.addEventListener("input", () => {
+    syncQuotaGuardUI();
+    syncDirtyState();
+  });
+  input.addEventListener("change", () => {
+    updateQuotaThreshold(target, readNum(input), true);
+  });
+  input.addEventListener("blur", () => {
+    updateQuotaThreshold(target, readNum(input), true);
+  });
+}
+
+for (const stp of steppers) {
+  const target = stp.dataset.for === "5h" ? "5h" : "weekly";
+  const input = target === "5h" ? elQuota5hInput : elQuotaWeeklyInput;
+  for (const btn of Array.from(stp.querySelectorAll<HTMLButtonElement>(".step-btn"))) {
+    btn.addEventListener("click", () => {
+      const delta = Number(btn.dataset.step) || 0;
+      updateQuotaThreshold(target, readNum(input) + delta, true);
+    });
+  }
+}
 
 for (const btn of verbosityButtons) {
   btn.addEventListener("click", () => {
@@ -3180,23 +3199,11 @@ for (const btn of reviewerButtons) {
     syncDirtyState();
   });
 }
-for (const btn of qmodeButtons) {
-  btn.addEventListener("click", () => {
-    activeQuotaMode = btn.dataset.qmode === "block" ? "block" : "warn";
-    setSegmented(qmodeButtons, "qmode", activeQuotaMode);
-    syncQuotaGuardUI();
-    syncDirtyState();
-  });
-}
 for (const grp of presetGroups) {
-  const target = grp.dataset.for;
+  const target = grp.dataset.for === "5h" ? "5h" : "weekly";
   for (const chip of Array.from(grp.querySelectorAll<HTMLButtonElement>(".preset"))) {
     chip.addEventListener("click", () => {
-      elQuotaGuardEnabled.checked = true;
-      if (target === "5h") elQuota5hInput.value = chip.dataset.pct || "10";
-      else elQuotaWeeklyInput.value = chip.dataset.pct || "10";
-      syncQuotaGuardUI();
-      syncDirtyState();
+      updateQuotaThreshold(target, Number(chip.dataset.pct ?? 5), true);
     });
   }
 }
@@ -3227,7 +3234,7 @@ async function checkUpdate(opts?: { force?: boolean; silent?: boolean }) {
     if (!sc || !sc.ok) {
       if (!silent) {
         elUpdateStatusText.textContent = sc?.error || "检查更新失败";
-        elUpdateStatusText.className = "desc update-status err";
+        elUpdateStatusText.className = "update-status err";
       }
       return;
     }
@@ -3235,14 +3242,14 @@ async function checkUpdate(opts?: { force?: boolean; silent?: boolean }) {
       elTabUpdateDot.classList.remove("show");
       if (!silent) {
         elUpdateStatusText.textContent = `v${sc.currentVersion || elPluginVer.textContent} · 暂无发布版本`;
-        elUpdateStatusText.className = "desc update-status";
+        elUpdateStatusText.className = "update-status";
       }
       return;
     }
     if (sc.hasUpdate && sc.latestVersion) {
       elTabUpdateDot.classList.add("show");
       elUpdateStatusText.textContent = `有新版 v${sc.latestVersion}`;
-      elUpdateStatusText.className = "desc update-status warn";
+      elUpdateStatusText.className = "update-status warn";
       if (sc.assetUrl) {
         btnApplyUpdate.textContent = `更新到 v${sc.latestVersion}`;
         btnApplyUpdate.dataset.version = sc.latestVersion;
@@ -3257,15 +3264,15 @@ async function checkUpdate(opts?: { force?: boolean; silent?: boolean }) {
     } else {
       elTabUpdateDot.classList.remove("show");
       if (!silent) {
-        elUpdateStatusText.textContent = `已是最新版本 v${sc.currentVersion || elPluginVer.textContent}`;
-        elUpdateStatusText.className = "desc update-status ok";
+        elUpdateStatusText.textContent = `已是最新 v${sc.currentVersion || elPluginVer.textContent}`;
+        elUpdateStatusText.className = "update-status ok";
         setToast("已是最新版本", "ok");
       }
     }
   } catch (err) {
     if (!silent) {
       elUpdateStatusText.textContent = `检查失败：${err instanceof Error ? err.message : String(err)}`;
-      elUpdateStatusText.className = "desc update-status err";
+      elUpdateStatusText.className = "update-status err";
     }
   } finally {
     if (!silent) btnCheckUpdate.disabled = false;
@@ -3277,7 +3284,7 @@ async function applyPluginUpdate(opts?: { isAuto?: boolean }) {
   btnApplyUpdate.disabled = true;
   btnCheckUpdate.disabled = true;
   elUpdateStatusText.textContent = isAuto ? "后台升级中..." : "正在下载更新...";
-  elUpdateStatusText.className = "desc update-status";
+  elUpdateStatusText.className = "update-status";
   if (!isAuto) setToast("正在更新插件...");
   try {
     const res = await app.callServerTool({ name: "app_apply_update", arguments: { isAuto } });
@@ -3291,16 +3298,16 @@ async function applyPluginUpdate(opts?: { isAuto?: boolean }) {
           sc.reason === "active_tasks"
             ? `有新版 v${pendingVer}（任务运行中，稍后升级）`
             : `有新版 v${pendingVer}`;
-        elUpdateStatusText.className = "desc update-status warn";
+        elUpdateStatusText.className = "update-status warn";
       } else {
         elUpdateStatusText.textContent = `v${elPluginVer.textContent}`;
-        elUpdateStatusText.className = "desc update-status";
+        elUpdateStatusText.className = "update-status";
       }
       return;
     }
     if (!sc?.ok) {
       elUpdateStatusText.textContent = sc?.error || "更新失败";
-      elUpdateStatusText.className = "desc update-status err";
+      elUpdateStatusText.className = "update-status err";
       if (!isAuto) setToast(sc?.error || "更新失败", "err");
       return;
     }
@@ -3309,7 +3316,7 @@ async function applyPluginUpdate(opts?: { isAuto?: boolean }) {
     delete btnApplyUpdate.dataset.version;
     elTabUpdateDot.classList.remove("show");
     elUpdateStatusText.textContent = `已更新至 v${ver}，正在重载`;
-    elUpdateStatusText.className = "desc update-status ok";
+    elUpdateStatusText.className = "update-status ok";
     setToast(`已写入 v${ver}，正在重载...`, "ok");
     setTimeout(() => {
       void refreshFromServer();
@@ -3317,7 +3324,7 @@ async function applyPluginUpdate(opts?: { isAuto?: boolean }) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     elUpdateStatusText.textContent = `更新失败：${msg}`;
-    elUpdateStatusText.className = "desc update-status err";
+    elUpdateStatusText.className = "update-status err";
     if (!isAuto) setToast(`更新失败：${msg}`, "err");
   } finally {
     btnApplyUpdate.disabled = false;

@@ -62,7 +62,7 @@ export interface QuotaWindowInfo {
 
 export interface QuotaAlert {
   triggered: boolean;
-  mode: "warn" | "block";
+  mode: "warn";
   windows: Array<{
     key: string;
     label: string;
@@ -89,8 +89,6 @@ export interface QuotaSnapshot {
   rateLimitsFailed?: boolean;
   sessionTokens: { input: number; cached: number; output: number; total: number };
   quotaGuard: {
-    enabled: boolean;
-    mode: "warn" | "block";
     threshold5h: number;
     thresholdWeekly: number;
   };
@@ -172,7 +170,6 @@ function parseQuotaWindows(rateLimitsObj: Record<string, unknown>): QuotaWindowI
 }
 
 function thresholdForWindow(w: QuotaWindowInfo, cfg: CodexControlConfig): number {
-  if (!cfg.quotaGuardEnabled) return 0;
   if (w.key === "5h" || (w.windowMins !== null && w.windowMins <= 720)) {
     return cfg.quota5hMinRemainingPercent;
   }
@@ -187,7 +184,7 @@ function evaluateQuotaAlert(
   if (ordinaryUsageAllowed === false) {
     return {
       triggered: true,
-      mode: cfg.quotaGuardMode,
+      mode: "warn",
       windows: windows.map((w) => ({
         key: w.key,
         label: w.label,
@@ -196,10 +193,9 @@ function evaluateQuotaAlert(
         thresholdPercent: thresholdForWindow(w, cfg),
         ...(w.resetsIn ? { resetsIn: w.resetsIn } : {}),
       })),
-      message: "Codex 普通额度已耗尽，请主 Agent 决定暂停委派或提示用户。",
+      message: "Codex 普通额度已耗尽，请主 Agent 评估是否暂停委派或提示用户。",
     };
   }
-  if (!cfg.quotaGuardEnabled) return undefined;
 
   const hit: QuotaAlert["windows"] = [];
   for (const w of windows) {
@@ -222,12 +218,9 @@ function evaluateQuotaAlert(
     .join("；");
   return {
     triggered: true,
-    mode: cfg.quotaGuardMode,
+    mode: "warn",
     windows: hit,
-    message:
-      cfg.quotaGuardMode === "block"
-        ? `低额度拦截：${desc}。已阻止发起新轮次（可传 ignoreQuotaGuard=true 强制放行）。`
-        : `低额度提醒：${desc}。请主 Agent 评估是否切轻量模型、自行接手或暂停委派。`,
+    message: `低额度提醒：${desc}。请主 Agent 评估是否切轻量模型、自行接手或暂停委派。`,
   };
 }
 
@@ -393,8 +386,6 @@ export class CodexBridgeService {
       windows,
       sessionTokens: this.state.getSessionTokenTotals(),
       quotaGuard: {
-        enabled: cfg.quotaGuardEnabled,
-        mode: cfg.quotaGuardMode,
         threshold5h: cfg.quota5hMinRemainingPercent,
         thresholdWeekly: cfg.quotaWeeklyMinRemainingPercent,
       },
@@ -596,35 +587,11 @@ export class CodexBridgeService {
       ...(rateLimitsFailed ? { rateLimitsFailed: true } : {}),
       sessionTokens: this.state.getSessionTokenTotals(),
       quotaGuard: {
-        enabled: cfg.quotaGuardEnabled,
-        mode: cfg.quotaGuardMode,
         threshold5h: cfg.quota5hMinRemainingPercent,
         thresholdWeekly: cfg.quotaWeeklyMinRemainingPercent,
       },
       ...(quotaAlert ? { quotaAlert } : {}),
     };
-  }
-
-  private async evaluateQuotaBeforeRun(
-    cfg: CodexControlConfig,
-    ignoreQuotaGuard?: boolean
-  ): Promise<Record<string, unknown> | undefined> {
-    if (ignoreQuotaGuard || !cfg.quotaGuardEnabled) return;
-    const quota = await this.getQuota({ includeUsageHistory: false, forceRefresh: false });
-    if (cfg.quotaGuardMode !== "block") return;
-    if (quota.quotaAlert?.triggered) {
-      return {
-        status: "blocked_by_quota",
-        error: quota.quotaAlert.message,
-        quotaAlert: quota.quotaAlert,
-      };
-    }
-    if (quota.rateLimitsFailed) {
-      return {
-        status: "blocked_by_quota",
-        error: "低额度拦截：无法读取 Codex 实时额度，已阻止发起新轮次（可传 ignoreQuotaGuard=true 强制放行）。",
-      };
-    }
   }
 
   private async getVersionCached(codexBin?: string, force = false): Promise<CodexVersionInfo> {
@@ -783,12 +750,9 @@ export class CodexBridgeService {
     approvalsReviewer?: ApprovalsReviewer;
     developerInstructions?: string;
     disableGuardrails?: boolean;
-    ignoreQuotaGuard?: boolean;
     waitSeconds?: number;
   }): Promise<Record<string, unknown>> {
     const cfg = this.configStore.load();
-    const blocked = await this.evaluateQuotaBeforeRun(cfg, opts.ignoreQuotaGuard);
-    if (blocked) return blocked;
 
     const explicitCwd = opts.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : undefined;
     if (explicitCwd) this.noteActiveCwd(explicitCwd);
@@ -972,7 +936,6 @@ export class CodexBridgeService {
     model?: string;
     effort?: string;
     verbosity?: OutputVerbosity;
-    ignoreQuotaGuard?: boolean;
     waitSeconds?: number;
   }): Promise<Record<string, unknown>> {
     const instructions = opts.instructions?.trim();
@@ -996,8 +959,6 @@ export class CodexBridgeService {
     }
 
     const cfg = this.configStore.load();
-    const blocked = await this.evaluateQuotaBeforeRun(cfg, opts.ignoreQuotaGuard);
-    if (blocked) return blocked;
 
     const explicitCwd = opts.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : undefined;
     if (explicitCwd) this.noteActiveCwd(explicitCwd);
@@ -2187,29 +2148,29 @@ export class CodexBridgeService {
             label: "Node.js",
             ok: nodeOk,
             value: `v${process.versions.node}`,
-            hint: nodeOk ? undefined : "建议升级至 Node.js 20+",
+            hint: nodeOk ? undefined : "需要 Node.js 20+",
           },
           {
             key: "cli",
             label: "Codex CLI",
             ok: version.available,
-            value: version.available ? `v${cliVerClean || "已安装"}` : "未检测到",
+            value: version.available ? `v${cliVerClean || "已安装"}` : "未安装",
             ...(version.available
               ? { tooltip: version.resolvedPath }
-              : { hint: "请运行：npm install -g @openai/codex" }),
+              : { hint: "终端运行：npm i -g @openai/codex" }),
           },
           {
             key: "auth",
             label: "登录状态",
             ok: loggedIn,
-            value: loggedIn ? "已复用系统登录" : "未登录",
-            ...(loggedIn ? {} : { hint: "请在终端运行：codex login" }),
+            value: loggedIn ? "已登录" : "未登录",
+            ...(loggedIn ? {} : { hint: "终端运行：codex login" }),
           },
           {
             key: "app-server",
-            label: "App-Server 引擎",
+            label: "Codex 服务",
             ok: appServerOk,
-            value: appServerOk ? `已连通 · ${models.length} 个模型` : "未连通",
+            value: appServerOk ? `已连接 · ${models.length} 个模型` : "未连接",
             ...(appServerOk ? {} : { hint: error || "请检查 Codex CLI 安装" }),
           },
         ];

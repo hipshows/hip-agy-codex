@@ -9,7 +9,6 @@ export type ApprovalPolicy = "on-request" | "never" | "untrusted";
 export type ApprovalsReviewer = "auto_review" | "user";
 export type ServiceTier = "default" | "priority";
 export type OutputVerbosity = "low" | "medium" | "high";
-export type QuotaGuardMode = "warn" | "block";
 export type CloseThreadAction = "keep" | "archive" | "delete";
 
 export interface CodexControlConfig {
@@ -22,8 +21,6 @@ export interface CodexControlConfig {
   approvalsReviewer: ApprovalsReviewer;
   guardrailsEnabled: boolean;
   guardrailsText: string;
-  quotaGuardEnabled: boolean;
-  quotaGuardMode: QuotaGuardMode;
   quota5hMinRemainingPercent: number;
   quotaWeeklyMinRemainingPercent: number;
   defaultWaitSeconds: number;
@@ -105,8 +102,6 @@ export function defaultConfig(): CodexControlConfig {
     approvalsReviewer: "auto_review",
     guardrailsEnabled: false,
     guardrailsText: DEFAULT_GUARDRAILS,
-    quotaGuardEnabled: true,
-    quotaGuardMode: "warn",
     quota5hMinRemainingPercent: 5,
     quotaWeeklyMinRemainingPercent: 5,
     defaultWaitSeconds: 120,
@@ -172,19 +167,12 @@ function normalizeConfig(raw: (Partial<CodexControlConfig> & { autoStopMinRemain
   const serviceTier: ServiceTier = raw.serviceTier === "priority" ? "priority" : "default";
   const verbosity: OutputVerbosity =
     raw.verbosity === "low" || raw.verbosity === "high" ? raw.verbosity : "medium";
-  const quotaGuardMode: QuotaGuardMode = raw.quotaGuardMode === "block" ? "block" : "warn";
   const closeThreadAction: CloseThreadAction =
     raw.closeThreadAction === "archive" || raw.closeThreadAction === "delete" ? raw.closeThreadAction : "keep";
 
-  // 兼容旧版单一阈值字段迁移
+  // 兼容旧版单一阈值字段迁移（低额度提醒现默认常开、纯提醒模式，填 0 不监控）
   const hasLegacyStop = typeof raw.autoStopMinRemainingPercent === "number";
   const legacyStop = hasLegacyStop ? clampPercent(raw.autoStopMinRemainingPercent, 0) : 0;
-  const quotaGuardEnabled =
-    typeof raw.quotaGuardEnabled === "boolean"
-      ? raw.quotaGuardEnabled
-      : hasLegacyStop
-        ? legacyStop > 0
-        : base.quotaGuardEnabled;
   const quota5hMinRemainingPercent =
     raw.quota5hMinRemainingPercent !== undefined
       ? clampPercent(raw.quota5hMinRemainingPercent, base.quota5hMinRemainingPercent)
@@ -218,8 +206,6 @@ function normalizeConfig(raw: (Partial<CodexControlConfig> & { autoStopMinRemain
     approvalsReviewer,
     guardrailsEnabled: typeof raw.guardrailsEnabled === "boolean" ? raw.guardrailsEnabled : base.guardrailsEnabled,
     guardrailsText,
-    quotaGuardEnabled,
-    quotaGuardMode,
     quota5hMinRemainingPercent,
     quotaWeeklyMinRemainingPercent,
     defaultWaitSeconds: Math.round(clampWaitSeconds(raw.defaultWaitSeconds, base.defaultWaitSeconds)),

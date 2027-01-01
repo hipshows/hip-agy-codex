@@ -150,6 +150,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.ok(html.includes('data-verbosity="low"') && html.includes('data-verbosity="medium"') && html.includes('data-verbosity="high"'));
     assert.ok(html.includes('data-closeaction="keep"') && html.includes('data-closeaction="archive"') && html.includes('data-closeaction="delete"'));
     assert.ok(html.includes('id="skillText"') && html.includes('id="btnResetSkill"') && html.includes('id="deleteCloseWarn"') && html.includes("btn-clear-usage"));
+    assert.ok(html.includes('class="stepper"') && html.includes('data-step="-1"') && html.includes('data-step="1"') && !html.includes('id="quotaGuardEnabled"') && !html.includes('data-qmode="block"'));
     assert.ok(html.includes('data-pct="5"') && html.includes('data-pct="10"') && html.includes('data-pct="20"'));
     assert.ok(!html.includes('data-pct="15"'), "Legacy 15% preset should be removed");
     assert.ok(html.includes("autoUpdateEnabled") && html.includes("btnCheckUpdate") && html.includes("btnApplyUpdate"));
@@ -164,7 +165,6 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(initCfg.config.guardrailsEnabled, false);
     assert.equal(initCfg.config.verbosity, "medium");
     assert.equal(initCfg.config.closeThreadAction, "keep");
-    assert.equal(initCfg.config.quotaGuardEnabled, true);
     assert.equal(initCfg.config.quota5hMinRemainingPercent, 5);
     assert.equal(initCfg.config.quotaWeeklyMinRemainingPercent, 5);
     assert.equal(initCfg.config.autoUpdate, false);
@@ -183,7 +183,6 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
           verbosity: "low",
           closeThreadAction: "archive",
           autoUpdate: true,
-          quotaGuardEnabled: true,
           quota5hMinRemainingPercent: 5,
           quotaWeeklyMinRemainingPercent: 20,
           guardrailsText: "AGENT_TUNED_PROMPT_V1",
@@ -218,8 +217,6 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
         approvalsReviewer: "auto_review",
         approvalPolicy: "on-request",
         sandbox: "workspace-write",
-        quotaGuardEnabled: true,
-        quotaGuardMode: "warn",
         quota5hMinRemainingPercent: 10,
         quotaWeeklyMinRemainingPercent: 20,
         closeThreadAction: "delete",
@@ -709,7 +706,7 @@ test("bridge service regression checks", async (t) => {
   await t.test("sparse quota updates refresh windows without extending the full read TTL", async (t) => {
     let now = 100_000;
     t.mock.method(Date, "now", () => now);
-    const svc = bridge({ quotaGuardEnabled: true });
+    const svc = bridge({ quota5hMinRemainingPercent: 10, quotaWeeklyMinRemainingPercent: 10 });
     let reads = 0;
     const limits = (usedPercent) => ({ primary: { usedPercent, windowDurationMins: 300 } });
     svc.rpc = async (method) => {
@@ -1036,7 +1033,7 @@ test("bridge service regression checks", async (t) => {
     assert.equal(calls.filter(([m]) => m === "thread/inject_items").length, 2);
   });
 
-  await t.test("UsageLedger merges concurrent multi-window writes on compaction and block mode fails closed on quota error", async () => {
+  await t.test("UsageLedger merges concurrent multi-window writes on compaction and quota reminder never blocks new tasks", async () => {
     const sharedDir = path.join(tmpDir, "ledger-multi");
     const ledgerA = new UsageLedger(sharedDir);
     const ledgerB = new UsageLedger(sharedDir);
@@ -1065,17 +1062,30 @@ test("bridge service regression checks", async (t) => {
     const summaryB = ledgerB.summarize({ threadId: "win-b" });
     assert.equal(summaryB.totals.turns, 1);
 
-    // block 模式下额度查询失败应明确阻断，传 ignoreQuotaGuard=true 仍可放行
-    const svcBlock = bridge({ quotaGuardEnabled: true, quotaGuardMode: "block" });
-    svcBlock.rpc = async (method) => {
-      if (method === "account/rateLimits/read") throw new Error("timeout");
+    // 低额度提醒常开且永不阻断新任务；低于阈值仅返回 warn 提醒，阈值设为 0 时不提醒
+    const svcWarn = bridge({ quotaWeeklyMinRemainingPercent: 10 });
+    svcWarn.state.handleNotification("account/rateLimits/updated", {
+      rateLimits: { secondary: { usedPercent: 92, windowDurationMins: 10080 } },
+    });
+    svcWarn.rpc = async (method) => {
       if (method === "thread/start") return { thread: { id: "t-ok", cwd: rootDir } };
       return { turn: { id: "turn-ok" } };
     };
-    const blocked = await svcBlock.chat({ prompt: "hi", waitSeconds: 0 });
-    assert.equal(blocked.status, "blocked_by_quota");
-    const bypassed = await svcBlock.chat({ prompt: "hi", ignoreQuotaGuard: true, waitSeconds: 0 });
-    assert.equal(bypassed.threadId, "t-ok");
+    const resWarn = await svcWarn.chat({ prompt: "hi", waitSeconds: 0 });
+    assert.equal(resWarn.threadId, "t-ok");
+    assert.equal(resWarn.quotaAlert?.triggered, true);
+    assert.equal(resWarn.quotaAlert?.mode, "warn");
+
+    const svcZero = bridge({ quotaWeeklyMinRemainingPercent: 0, quota5hMinRemainingPercent: 0 });
+    svcZero.state.handleNotification("account/rateLimits/updated", {
+      rateLimits: { secondary: { usedPercent: 98, windowDurationMins: 10080 } },
+    });
+    svcZero.rpc = async (method) => {
+      if (method === "thread/start") return { thread: { id: "t-zero", cwd: rootDir } };
+      return { turn: { id: "turn-zero" } };
+    };
+    const resZero = await svcZero.chat({ prompt: "hi", waitSeconds: 0 });
+    assert.equal(resZero.quotaAlert, undefined);
   });
 
   await t.test("close/resume resets usage baseline, compact holds active lock, delete failure unloads, and thread/deleted cleans up", async () => {
@@ -1529,7 +1539,6 @@ test("bridge service regression checks", async (t) => {
     );
     const migStore = new ConfigStore(migDir);
     assert.equal(migStore.load().guardrailsText, cfgMod.DEFAULT_GUARDRAILS);
-    assert.equal(migStore.load().quotaGuardEnabled, true);
     assert.equal(migStore.load().quota5hMinRemainingPercent, 5);
     assert.equal(migStore.load().quotaWeeklyMinRemainingPercent, 5);
 

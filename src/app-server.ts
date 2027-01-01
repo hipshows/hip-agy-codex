@@ -137,7 +137,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "hip-agy-codex",
             title: "hip-agy-codex",
-            version: "0.1.6",
+            version: "0.1.7",
           },
           capabilities: {
             experimentalApi: true,

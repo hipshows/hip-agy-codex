@@ -111,7 +111,7 @@
     }
 
     .page {
-      max-width: 660px;
+      max-width: 600px;
       margin: 0 auto;
       padding: 16px 18px 28px;
     }
@@ -357,13 +357,15 @@
       width: 15px;
       height: 15px;
       border-radius: 50%;
-      border: 1px solid var(--ui-3);
+      border: 1px solid var(--ui-2);
       color: var(--tx-3);
       font-size: 10.5px;
       font-weight: 600;
       line-height: 1;
+      flex-shrink: 0;
       cursor: default;
       user-select: none;
+      transition: border-color 0.12s ease, color 0.12s ease;
     }
     .help-tip:hover { border-color: var(--tx-2); color: var(--tx); }
     .help-tip::after {
@@ -379,12 +381,13 @@
       color: var(--tx);
       font-size: 12px;
       font-weight: 400;
+      line-height: 1.45;
       white-space: nowrap;
       box-shadow: var(--shadow-pop);
       opacity: 0;
       pointer-events: none;
       transition: opacity 0.14s ease, transform 0.14s ease;
-      z-index: 80;
+      z-index: 90;
     }
     .help-tip:hover::after {
       opacity: 1;
@@ -392,28 +395,87 @@
     }
 
     .section {
-      padding: 20px 0;
-      border-bottom: 1px solid var(--ui);
+      padding: 0;
+      margin-top: 20px;
     }
-    .section:last-child { border-bottom: none; }
+    .section:first-child { margin-top: 16px; }
     .section-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 6px 10px;
-      margin-bottom: 12px;
+      margin-bottom: 8px;
+      padding: 0 2px;
     }
     .section-title {
       margin: 0;
-      font-size: 15px;
+      font-size: 12.5px;
       font-weight: 600;
-      color: var(--tx);
+      letter-spacing: 0.02em;
+      color: var(--tx-2);
     }
     .section-note {
-      font-size: 12.5px;
-      color: var(--tx-2);
+      font-size: 12px;
+      color: var(--tx-3);
       font-variant-numeric: tabular-nums;
+    }
+
+    /* 单层扁平分组面板（禁嵌套卡片）：明确区分大分类与行内分隔 */
+    .group-box {
+      background: var(--bg-2);
+      border: 1px solid var(--ui);
+      border-radius: 10px;
+      padding: 0 16px;
+    }
+    .group-box.padded {
+      padding: 14px 16px;
+    }
+    .group-box.kpi-box {
+      padding: 12px 16px;
+    }
+    .group-box.env-box {
+      padding: 4px 16px;
+    }
+    .group-box.table-box {
+      padding: 4px 14px 6px;
+    }
+    .group-box.list-box {
+      padding: 6px 10px;
+    }
+    /* 分组面板内的交互控件使用反差底色，营造清晰的轻度层次 */
+    .group-box .dd-trigger,
+    .group-box .seg,
+    .group-box .stepper {
+      background: var(--bg);
+    }
+    .group-box .seg button.active {
+      background: var(--seg-active-bg);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    }
+    .group-box .preset {
+      background: var(--bg);
+    }
+    .group-box .preset:hover {
+      background: var(--ui);
+    }
+    .group-box .preset.active {
+      background: var(--accent-bg);
+    }
+    .group-box .notice {
+      margin: 4px 0 10px;
+    }
+    .group-box .m-table th {
+      background: transparent;
+    }
+    .group-box .m-table tbody tr:hover td {
+      background: color-mix(in srgb, var(--ui) 55%, transparent);
+    }
+    .group-box .thread-item:hover {
+      background: color-mix(in srgb, var(--ui) 55%, transparent);
+    }
+    .group-box .m-empty {
+      padding: 20px 0;
     }
 
     /* 额度条：宽屏自动双列并排省高度 */
@@ -509,8 +571,8 @@
       align-items: center;
       justify-content: space-between;
       gap: 14px;
-      min-height: 46px;
-      padding: 8px 0;
+      min-height: 44px;
+      padding: 6px 0;
     }
     .row + .row { border-top: 1px solid var(--ui); }
     .row.row-disabled {
@@ -521,16 +583,21 @@
       font-size: 12.5px;
       color: var(--tx-3);
     }
-    .row-label { min-width: 0; }
+    .row-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
     .row-label .name {
       font-size: 13.5px;
       font-weight: 500;
       color: var(--tx);
+      white-space: nowrap;
     }
     .row-label .desc {
       font-size: 12.5px;
       color: var(--tx-2);
-      margin-top: 2px;
     }
     .row-ctrl {
       flex-shrink: 0;
@@ -550,7 +617,7 @@
       .ctrl-w { width: 100% !important; }
     }
 
-    .ctrl-w { width: 268px; }
+    .ctrl-w { width: 252px; }
 
     /* 统一中性边框，移除突兀蓝色聚焦框与拥挤的原生数字上下箭头 */
     input[type="text"], input[type="number"], textarea {
@@ -836,47 +903,79 @@
     }
 
     /* 额度提醒配置区 */
-    .guard-body {
-      margin-top: 4px;
-    }
-    .guard-body.disabled {
-      opacity: 0.42;
-      pointer-events: none;
-    }
     .pct-ctrl {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
       flex-wrap: wrap;
     }
-    .num-unit {
+    .stepper {
       display: inline-flex;
-      align-items: center;
+      align-items: stretch;
+      height: 30px;
       border: 1px solid var(--ui);
       background: var(--bg-2);
       border-radius: var(--r);
-      height: 32px;
-      padding: 0 8px 0 4px;
-      transition: border-color 0.12s ease, background-color 0.12s ease;
+      overflow: hidden;
+      transition: border-color 0.14s ease, background-color 0.14s ease;
     }
-    .num-unit:hover { border-color: var(--ui-2); }
-    .num-unit:focus-within {
+    .stepper:hover { border-color: var(--ui-2); }
+    .stepper:focus-within {
       border-color: var(--border-focus);
       background: var(--bg);
     }
-    .num-unit input {
-      width: 44px;
-      height: 30px;
+    .step-btn {
+      width: 28px;
+      height: 100%;
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: var(--tx-2);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      user-select: none;
+      transition: background-color 0.12s ease, color 0.12s ease;
+    }
+    .step-btn svg {
+      width: 13px;
+      height: 13px;
+    }
+    .step-btn:first-child { border-right: 1px solid var(--ui); }
+    .step-btn:last-child { border-left: 1px solid var(--ui); }
+    .step-btn:hover:not(:disabled) {
+      background: var(--ui);
+      color: var(--tx);
+    }
+    .step-btn:active:not(:disabled) {
+      background: var(--ui-2);
+    }
+    .step-btn:disabled {
+      opacity: 0.32;
+      cursor: not-allowed;
+    }
+    .step-val {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 7px 0 4px;
+    }
+    .step-val input {
+      width: 34px;
+      height: 28px;
       border: none;
       background: transparent;
       text-align: center;
-      padding: 0 2px;
+      padding: 0 1px;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 500;
       font-variant-numeric: tabular-nums;
     }
-    .num-unit input:focus { border: none; background: transparent; }
-    .num-unit span {
-      font-size: 12.5px;
-      color: var(--tx-2);
+    .step-val input:focus { border: none; background: transparent; }
+    .step-val span {
+      font-size: 12px;
+      color: var(--tx-3);
       user-select: none;
     }
 
@@ -885,17 +984,18 @@
       gap: 4px;
     }
     .preset {
-      height: 28px;
-      padding: 0 8px;
-      border-radius: 5px;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: var(--r);
       border: 1px solid var(--ui);
       background: transparent;
       color: var(--tx-2);
       font-family: var(--mono);
       font-size: 12px;
       cursor: pointer;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
     }
-    .preset:hover { background: var(--ui-2); color: var(--tx); }
+    .preset:hover { background: var(--ui); color: var(--tx); }
     .preset.active {
       background: var(--accent-bg);
       color: var(--accent);
@@ -916,14 +1016,15 @@
     }
     .notice.show { display: block; }
 
-    /* 提示词编辑框：双区块对称高度，禁右下角拖拉角 + 细滚动条 */
+    /* 提示词编辑框：双区块对称圆角容器（单层不套外框），禁右下角拖拉角 + 细滚动条 */
     textarea {
       width: 100%;
       height: 224px;
-      padding: 10px 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
       font-family: var(--mono);
       font-size: 13px;
-      line-height: 1.6;
+      line-height: 1.62;
       resize: none;
       scrollbar-width: thin;
       scrollbar-color: var(--ui-3) transparent;
@@ -948,7 +1049,7 @@
       overflow-wrap: anywhere;
     }
 
-    /* 环境检测列表：宽屏 2×2 紧凑网格，窄屏单列 */
+    /* 环境检测列表：单层分组内严格 2×2 等高网格，仅行间统一横线 */
     .env-list {
       display: grid;
       grid-template-columns: 1fr;
@@ -956,15 +1057,17 @@
     .env-item {
       display: flex;
       flex-direction: column;
+      justify-content: center;
       gap: 3px;
-      padding: 9px 0;
+      min-height: 40px;
+      padding: 8px 0;
       border-bottom: 1px solid var(--ui);
     }
     .env-item:last-child { border-bottom: none; }
-    @media (min-width: 640px) {
+    @media (min-width: 540px) {
       .env-list {
         grid-template-columns: 1fr 1fr;
-        gap: 0 28px;
+        gap: 0 24px;
       }
       .env-item:nth-last-child(-n+2) { border-bottom: none; }
     }
@@ -1001,9 +1104,11 @@
 
     /* 版本与更新状态文字 */
     .update-status {
-      font-size: 13px;
+      font-family: var(--mono);
+      font-size: 12.5px;
       color: var(--tx-2);
       font-variant-numeric: tabular-nums;
+      margin-left: 4px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -1102,9 +1207,19 @@
     }
     body.hide-save .save-group { display: none; }
     .btn.save-btn {
+      position: relative;
       height: 30px;
       padding: 0 12px;
       font-size: 13px;
+    }
+    .btn.save-btn.dirty::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.25);
+      flex-shrink: 0;
     }
     .btn.top-act-btn {
       height: 30px;
@@ -1704,7 +1819,7 @@
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
       gap: 12px 16px;
-      padding: 4px 0 2px;
+      padding: 0;
     }
     .kpi-item {
       display: flex;
@@ -1789,7 +1904,7 @@
     .copy-id-btn {
       border: none;
       background: transparent;
-      color: var(--tx-3);
+      color: var(--tx-2);
       width: 24px;
       height: 22px;
       border-radius: 4px;
@@ -1802,15 +1917,15 @@
       flex-shrink: 0;
       transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
     }
-    .more-btn { opacity: 0.32; }
+    .more-btn { opacity: 0.65; }
     .copy-id-btn { opacity: 0; }
     .thread-item:hover .copy-id-btn,
     .thread-item.selected .copy-id-btn,
     .copy-id-btn:focus-visible,
     .copy-id-btn.copied {
-      opacity: 0.78;
+      opacity: 0.85;
     }
-    .copy-id-btn:hover { opacity: 1; background: var(--ui); color: var(--tx); }
+    .copy-id-btn:hover { opacity: 1; background: var(--ui-2); color: var(--tx); }
     .copy-id-btn.copied { color: var(--ok); opacity: 1; }
     .thread-item:hover .more-btn,
     .thread-item.selected .more-btn,
@@ -1818,7 +1933,7 @@
     .more-btn:focus-visible {
       opacity: 1;
     }
-    .more-btn:hover { background: var(--ui); color: var(--tx); }
+    .more-btn:hover { background: var(--ui-2); color: var(--tx); }
 
     /* 侧栏调用详情：悬停轻浮卡 + 左键点击行内展开（取代系统默认 title 气泡） */
     #paneTurnsScroll .m-table tbody tr.turn-row { cursor: pointer; }
@@ -1992,67 +2107,73 @@
       min-width: 0;
     }
 
-    @media (max-width: 899px) {
+    @media (max-width: 819px) {
       .rail-account { flex-wrap: wrap; }
       .rail-plan-row { width: auto; }
       .tab-icon { display: none; }
     }
 
-    @media (min-width: 900px) {
+    @media (min-width: 820px) {
       body.surface-global .page {
-        max-width: 1116px;
+        max-width: 960px;
         margin: 0 auto;
-        padding: 16px 28px 20px;
+        padding: 24px 28px 36px;
         display: grid;
-        grid-template-columns: 236px minmax(0, 1fr);
-        gap: 36px;
-        align-items: start;
+        grid-template-columns: 204px minmax(0, 1fr);
+        gap: 32px;
+        align-items: stretch;
       }
       body.surface-global .global-rail {
+        align-self: stretch;
+        padding-right: 20px;
+        border-right: 1px solid var(--ui);
+      }
+      body.surface-global .rail-sticky {
         position: sticky;
-        top: 16px;
-        min-height: calc(100vh - 36px);
+        top: 24px;
         display: flex;
         flex-direction: column;
         gap: 14px;
-        padding-right: 18px;
-        border-right: 1px solid var(--ui);
       }
       body.surface-global .main-topbar {
-        padding: 2px 0 10px;
+        padding: 0 0 12px;
         margin-bottom: 0;
-        min-height: 40px;
+        height: 44px;
+        min-height: 44px;
+      }
+      body.surface-global .header {
+        align-items: center;
+        justify-content: flex-start;
+        padding: 0 4px 12px 6px;
+        height: 44px;
+        min-height: 44px;
+        border-bottom: 1px solid var(--ui);
       }
       body.surface-global .section {
-        padding: 13px 0;
+        padding: 0;
+        margin-top: 20px;
+      }
+      body.surface-global .section:first-child {
+        margin-top: 16px;
       }
       body.surface-global .section-head {
         margin-bottom: 8px;
       }
       body.surface-global .row {
-        min-height: 40px;
+        min-height: 44px;
         padding: 6px 0;
-      }
-      body.surface-global .row-label .desc {
-        margin-top: 1px;
       }
       body.surface-global .env-item {
-        padding: 6px 0;
+        padding: 8px 0;
       }
       body.surface-global .quota-sub {
-        margin-top: 7px;
-      }
-      body.surface-global .header {
-        align-items: center;
-        justify-content: flex-start;
-        padding: 2px 4px 16px 8px;
-        border-bottom: 1px solid var(--ui);
+        margin-top: 8px;
       }
       body.surface-global .brand-inline {
-        gap: 9px;
+        gap: 8px;
       }
-      body.surface-global .brand-logo { width: 20px; height: 20px; }
-      body.surface-global .title { font-size: 18px; }
+      body.surface-global .brand-logo { width: 19px; height: 19px; }
+      body.surface-global .title { font-size: 16.5px; }
       body.surface-global .ver-tag { font-size: 11.5px; }
       body.surface-global .tabs {
         flex-direction: column;
@@ -2084,19 +2205,53 @@
         display: none;
       }
       body.surface-global .rail-account {
-        margin-top: auto;
-        padding: 12px 8px 4px;
+        margin-top: 6px;
+        padding: 14px 10px 6px;
         border-top: 1px solid var(--ui);
         flex-direction: column;
         align-items: flex-start;
         gap: 4px;
       }
-      /* 全部 4 个选项卡严格统一最大宽度，切 Tab 零宽度跳动、13 寸 Mac 零横向滚动 */
-      body.surface-global .global-main {
-        max-width: 788px;
-      }
+      /* 全部 4 个选项卡由 .page 统一控制总宽，主内容严格填满右侧轨道保持视觉居中 */
+      body.surface-global .global-main,
       body.surface-global .tab-panel {
-        max-width: 788px;
+        width: 100%;
+        max-width: none;
+      }
+      body.surface-global .ctrl-w {
+        width: 264px;
+      }
+    }
+
+    /* 主流 14/15 寸笔电与 1080p（1K）屏幕比例 */
+    @media (min-width: 1400px) {
+      body.surface-global .page {
+        max-width: 1040px;
+        padding: 28px 32px 44px;
+        grid-template-columns: 216px minmax(0, 1fr);
+        gap: 36px;
+      }
+      body.surface-global .rail-sticky {
+        top: 28px;
+      }
+      body.surface-global .ctrl-w {
+        width: 280px;
+      }
+    }
+
+    /* 2K / 4K 高分大屏舒展比例 */
+    @media (min-width: 2200px) {
+      body.surface-global .page {
+        max-width: 1120px;
+        padding: 36px 36px 52px;
+        grid-template-columns: 228px minmax(0, 1fr);
+        gap: 44px;
+      }
+      body.surface-global .rail-sticky {
+        top: 36px;
+      }
+      body.surface-global .ctrl-w {
+        width: 296px;
       }
     }
 
@@ -2228,7 +2383,7 @@
     #panel-usage .m-table th:first-child,
     #panel-usage .m-table td:first-child { padding-left: 0; }
     #usageThreadsList .thread-item {
-      margin: 0 -9px;
+      margin: 0;
       border-radius: 6px;
     }
     .thread-item.selected {
@@ -2344,7 +2499,7 @@
         </svg>
         <span class="brand-text">
           <h1 class="title">hip-agy-codex</h1>
-          <span id="paneVer" class="ver-tag">0.1.6</span>
+          <span id="paneVer" class="ver-tag">0.1.7</span>
         </span>
       </div>
       <div class="pane-right">
@@ -2444,6 +2599,7 @@
   <!-- 表面 2：左侧系统边栏（宽屏左导航+统一宽主内容） -->
   <div id="globalRoot" class="page">
     <aside class="global-rail">
+      <div class="rail-sticky">
       <header class="header">
         <div class="brand-inline">
           <svg class="brand-logo" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -2494,10 +2650,11 @@
             <span id="connText" class="rail-status-text">同步中</span>
             <span id="railPlanMeta" class="rail-plan"></span>
           </span>
-          <button id="btnToggleEmail" class="eye-btn" type="button" title="显示账号" aria-label="显示或隐藏账号" style="display:none;"></button>
+          <button id="btnToggleEmail" class="eye-btn" type="button" title="隐藏账号" aria-label="显示或隐藏账号" style="display:none;"></button>
         </div>
         <div id="railEmailMeta" class="rail-email"></div>
-        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.6</span><span id="railCliMeta"></span></div>
+        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.7</span><span id="railCliMeta"></span></div>
+      </div>
       </div>
     </aside>
 
@@ -2524,7 +2681,7 @@
         <div class="section-head">
           <div class="title-with-help">
             <h3 class="section-title">总览</h3>
-            <span class="help-tip" data-tip="本地统计，仅计本插件调用">?</span>
+            <span class="help-tip" data-tip="仅统计本插件调用，不含终端直接使用的 Codex">?</span>
           </div>
           <div class="usage-head-ctrl">
             <div class="seg seg-sm seg-4" role="group" aria-label="统计时间范围">
@@ -2539,91 +2696,98 @@
             </button>
           </div>
         </div>
-        <div id="usageTotalLine" class="kpi-grid">加载中...</div>
+        <div class="group-box kpi-box">
+          <div id="usageTotalLine" class="kpi-grid">加载中...</div>
+        </div>
       </section>
 
       <section class="section">
         <div class="section-head">
           <h3 class="section-title">模型用量</h3>
         </div>
-        <div id="usageModelsWrap"></div>
+        <div class="group-box table-box">
+          <div id="usageModelsWrap"></div>
+        </div>
       </section>
 
       <section class="section">
         <div class="section-head">
           <div class="title-with-help">
             <h3 class="section-title">最近会话</h3>
-            <span class="help-tip" data-tip="本插件未归档会话，右键管理">?</span>
+            <span class="help-tip" data-tip="仅列本插件未归档会话，可右键管理">?</span>
           </div>
         </div>
-        <div id="usageThreadsList" class="thread-list"></div>
+        <div class="group-box list-box">
+          <div id="usageThreadsList" class="thread-list"></div>
+        </div>
       </section>
     </div>
 
-    <!-- 设置 1：常规（统一宽度单列，双列额度条 + 模型配置 + 2×2 环境检测 + 版本更新） -->
+    <!-- 设置 1：常规（统一单层分组面板 + 紧凑阅读宽度） -->
     <div id="panel-general" class="tab-panel active" role="tabpanel">
       <section class="section">
         <div class="section-head">
           <h3 class="section-title">额度</h3>
         </div>
-        <div id="quotaList" class="quota-stack">
-          <div class="meta-line">加载中...</div>
+        <div class="group-box padded">
+          <div id="quotaList" class="quota-stack">
+            <div class="meta-line">加载中...</div>
+          </div>
+          <div id="quotaFoot" class="quota-sub" style="display:none;"></div>
         </div>
-        <div id="quotaFoot" class="quota-sub" style="display:none;"></div>
       </section>
 
       <section class="section">
         <div class="section-head">
           <h3 class="section-title">模型配置</h3>
         </div>
-        <div class="rows">
-          <div class="row">
-            <div class="row-label">
-              <div class="name">默认模型</div>
-              <div class="desc">默认跟随本机配置</div>
-            </div>
-            <div class="row-ctrl">
-              <div id="ddModel" class="dd ctrl-w"></div>
-            </div>
-          </div>
-
-          <div class="row">
-            <div class="row-label">
-              <div class="name">思考深度</div>
-              <div class="desc">按任务复杂度选择</div>
-            </div>
-            <div class="row-ctrl">
-              <div id="ddEffort" class="dd ctrl-w"></div>
-            </div>
-          </div>
-
-          <div id="persistentWarn" class="notice">
-            最长运行 24 小时，日常请选 low / medium / high
-          </div>
-
-          <div class="row">
-            <div class="row-label">
-              <div class="name">回复长度</div>
-              <div class="desc">控制 Codex 回复长度</div>
-            </div>
-            <div class="row-ctrl">
-              <div class="seg seg-3 ctrl-w" role="group" aria-label="回复长度">
-                <button type="button" data-verbosity="low">精简</button>
-                <button type="button" data-verbosity="medium">标准</button>
-                <button type="button" data-verbosity="high">详细</button>
+        <div class="group-box">
+          <div class="rows">
+            <div class="row">
+              <div class="row-label">
+                <div class="name">默认模型</div>
+              </div>
+              <div class="row-ctrl">
+                <div id="ddModel" class="dd ctrl-w"></div>
               </div>
             </div>
-          </div>
 
-          <div class="row">
-            <div class="row-label">
-              <div class="name">响应速度</div>
-              <div class="desc">2x 极速消耗配额更快</div>
+            <div class="row">
+              <div class="row-label">
+                <div class="name">思考深度</div>
+              </div>
+              <div class="row-ctrl">
+                <div id="ddEffort" class="dd ctrl-w"></div>
+              </div>
             </div>
-            <div class="row-ctrl">
-              <div class="seg ctrl-w" role="group" aria-label="响应速度">
-                <button type="button" data-tier="default">标准</button>
-                <button type="button" data-tier="priority">2x 极速</button>
+
+            <div id="persistentWarn" class="notice">
+              最长运行 24 小时，日常建议选 low / medium / high
+            </div>
+
+            <div class="row">
+              <div class="row-label">
+                <div class="name">回复长度</div>
+              </div>
+              <div class="row-ctrl">
+                <div class="seg seg-3 ctrl-w" role="group" aria-label="回复长度">
+                  <button type="button" data-verbosity="low">精简</button>
+                  <button type="button" data-verbosity="medium">标准</button>
+                  <button type="button" data-verbosity="high">详细</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="row">
+              <div class="row-label">
+                <div class="name">响应速度</div>
+                <span class="help-tip" data-tip="2x 极速响应更快，额度消耗也更高">?</span>
+              </div>
+              <div class="row-ctrl">
+                <div class="seg ctrl-w" role="group" aria-label="响应速度">
+                  <button type="button" data-tier="default">标准</button>
+                  <button type="button" data-tier="priority">2x 极速</button>
+                </div>
               </div>
             </div>
           </div>
@@ -2634,8 +2798,10 @@
         <div class="section-head">
           <h3 class="section-title">环境检测</h3>
         </div>
-        <div id="envList" class="env-list">
-          <div class="meta-line">检测中...</div>
+        <div class="group-box env-box">
+          <div id="envList" class="env-list">
+            <div class="meta-line">检测中...</div>
+          </div>
         </div>
       </section>
 
@@ -2643,29 +2809,29 @@
         <div class="section-head">
           <h3 class="section-title">版本与更新</h3>
         </div>
-        <div class="rows">
-          <div class="row">
-            <div class="row-label">
-              <div class="name">当前版本</div>
-              <div id="updateStatusText" class="desc update-status">v0.1.6</div>
+        <div class="group-box">
+          <div class="rows">
+            <div class="row">
+              <div class="row-label">
+                <div class="name">当前版本</div>
+                <span id="updateStatusText" class="update-status">v0.1.7</span>
+              </div>
+              <div class="row-ctrl">
+                <button id="btnCheckUpdate" class="btn link" type="button">检查更新</button>
+                <button id="btnApplyUpdate" class="btn primary sm" type="button" style="display:none;">一键更新</button>
+              </div>
             </div>
-            <div class="row-ctrl">
-              <button id="btnCheckUpdate" class="btn link" type="button">检查更新</button>
-              <button id="btnApplyUpdate" class="btn primary sm" type="button" style="display:none;">一键更新</button>
-            </div>
-          </div>
 
-          <div class="row">
-            <div class="row-label">
-              <div class="name">自动更新</div>
-              <div class="desc">发现新版后台静默升级</div>
-            </div>
-            <div class="row-ctrl">
-              <label class="switch">
-                <input id="autoUpdateEnabled" type="checkbox" />
-                <span class="switch-track"></span>
-                <span>开启</span>
-              </label>
+            <div class="row">
+              <div class="row-label">
+                <div class="name">自动更新</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch" aria-label="自动更新">
+                  <input id="autoUpdateEnabled" type="checkbox" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
             </div>
           </div>
         </div>
@@ -2678,66 +2844,64 @@
         <div class="section-head">
           <h3 class="section-title">审批与沙盒</h3>
         </div>
-        <div class="rows">
-          <div class="row">
-            <div class="row-label">
-              <div class="name">审批方式</div>
-              <div class="desc">自动评估并放行常规操作</div>
-            </div>
-            <div class="row-ctrl">
-              <div class="seg ctrl-w" role="group" aria-label="审批方式">
-                <button type="button" data-reviewer="auto_review">自动审批</button>
-                <button type="button" data-reviewer="user">手动审批</button>
+        <div class="group-box">
+          <div class="rows">
+            <div class="row">
+              <div class="row-label">
+                <div class="name">审批方式</div>
+                <span class="help-tip" data-tip="自动审批会评估放行常规操作，不同于「从不询问」">?</span>
+              </div>
+              <div class="row-ctrl">
+                <div class="seg ctrl-w" role="group" aria-label="审批方式">
+                  <button type="button" data-reviewer="auto_review">自动审批</button>
+                  <button type="button" data-reviewer="user">手动审批</button>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div class="row">
-            <div class="row-label"><div class="name">审批时机</div></div>
-            <div class="row-ctrl"><div id="ddPolicy" class="dd ctrl-w"></div></div>
-          </div>
+            <div class="row">
+              <div class="row-label">
+                <div class="name">审批时机</div>
+              </div>
+              <div class="row-ctrl"><div id="ddPolicy" class="dd ctrl-w"></div></div>
+            </div>
 
-          <div class="row">
-            <div class="row-label"><div class="name">沙盒权限</div></div>
-            <div class="row-ctrl"><div id="ddSandbox" class="dd ctrl-w"></div></div>
+            <div class="row">
+              <div class="row-label">
+                <div class="name">沙盒权限</div>
+              </div>
+              <div class="row-ctrl"><div id="ddSandbox" class="dd ctrl-w"></div></div>
+            </div>
           </div>
         </div>
       </section>
 
       <section class="section">
         <div class="section-head">
-          <h2 class="section-title">低额度提醒</h2>
-          <label class="switch">
-            <input id="quotaGuardEnabled" type="checkbox" checked />
-            <span class="switch-track"></span>
-            <span>开启</span>
-          </label>
+          <div class="title-with-help">
+            <h3 class="section-title">低额度提醒</h3>
+            <span class="help-tip" data-tip="仅提醒主模型，不中断任务；设为 0% 关闭监控">?</span>
+          </div>
         </div>
 
-        <div id="guardBody" class="guard-body">
+        <div class="group-box">
           <div class="rows">
-            <div class="row">
-              <div class="row-label">
-                <div class="name">触发方式</div>
-                <div class="desc">不中断当前任务</div>
-              </div>
-              <div class="row-ctrl">
-                <div class="seg ctrl-w" role="group" aria-label="低额度触发方式">
-                  <button type="button" data-qmode="warn">提醒主 Agent</button>
-                  <button type="button" data-qmode="block">阻止新任务</button>
-                </div>
-              </div>
-            </div>
-
             <div id="rowQuota5h" class="row">
               <div class="row-label">
                 <div class="name">5 小时额度阈值</div>
-                <div id="descQuota5h" class="desc">填 0 不监控</div>
               </div>
               <div class="row-ctrl pct-ctrl">
-                <div class="num-unit">
-                  <input id="quota5hInput" type="number" inputmode="numeric" min="0" max="99" value="5" />
-                  <span>%</span>
+                <div class="stepper" data-for="5h">
+                  <button type="button" class="step-btn" data-step="-1" aria-label="5 小时阈值减 1%">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+                  </button>
+                  <div class="step-val">
+                    <input id="quota5hInput" type="number" inputmode="numeric" min="0" max="99" value="5" aria-label="5 小时额度阈值百分比" />
+                    <span>%</span>
+                  </div>
+                  <button type="button" class="step-btn" data-step="1" aria-label="5 小时阈值加 1%">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="8" y1="3.5" x2="8" y2="12.5"/><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+                  </button>
                 </div>
                 <div class="preset-group" data-for="5h">
                   <button type="button" class="preset" data-pct="5">5%</button>
@@ -2750,12 +2914,19 @@
             <div id="rowQuotaWeekly" class="row">
               <div class="row-label">
                 <div class="name">周额度阈值</div>
-                <div id="descQuotaWeekly" class="desc">填 0 不监控</div>
               </div>
               <div class="row-ctrl pct-ctrl">
-                <div class="num-unit">
-                  <input id="quotaWeeklyInput" type="number" inputmode="numeric" min="0" max="99" value="5" />
-                  <span>%</span>
+                <div class="stepper" data-for="weekly">
+                  <button type="button" class="step-btn" data-step="-1" aria-label="周额度阈值减 1%">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+                  </button>
+                  <div class="step-val">
+                    <input id="quotaWeeklyInput" type="number" inputmode="numeric" min="0" max="99" value="5" aria-label="周额度阈值百分比" />
+                    <span>%</span>
+                  </div>
+                  <button type="button" class="step-btn" data-step="1" aria-label="周额度阈值加 1%">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="8" y1="3.5" x2="8" y2="12.5"/><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+                  </button>
                 </div>
                 <div class="preset-group" data-for="weekly">
                   <button type="button" class="preset" data-pct="5">5%</button>
@@ -2772,32 +2943,34 @@
         <div class="section-head">
           <h3 class="section-title">会话控制</h3>
         </div>
-        <div class="rows">
-          <div class="row">
-            <div class="row-label">
-              <div class="name">结束对话处理</div>
-              <div class="desc">模型结束对话时先解锁，再按此项处理</div>
-            </div>
-            <div class="row-ctrl">
-              <div class="seg seg-3 ctrl-w" role="group" aria-label="结束对话处理">
-                <button type="button" data-closeaction="keep">保留</button>
-                <button type="button" data-closeaction="archive">归档</button>
-                <button type="button" data-closeaction="delete">删除</button>
+        <div class="group-box">
+          <div class="rows">
+            <div class="row">
+              <div class="row-label">
+                <div class="name">结束对话处理</div>
+                <span class="help-tip" data-tip="模型主动结束对话时，先解锁再按此项处理">?</span>
+              </div>
+              <div class="row-ctrl">
+                <div class="seg seg-3 ctrl-w" role="group" aria-label="结束对话处理">
+                  <button type="button" data-closeaction="keep">保留</button>
+                  <button type="button" data-closeaction="archive">归档</button>
+                  <button type="button" data-closeaction="delete">删除</button>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div id="deleteCloseWarn" class="notice">
-            模型结束对话时将永久删除记录（本地用量统计保留）
-          </div>
-
-          <div class="row">
-            <div class="row-label">
-              <div class="name">长任务回报间隔</div>
-              <div class="desc">到点回报进度，后台继续</div>
+            <div id="deleteCloseWarn" class="notice">
+              模型结束对话时将永久删除记录（本地用量统计保留）
             </div>
-            <div class="row-ctrl">
-              <div id="ddWait" class="dd ctrl-w"></div>
+
+            <div class="row">
+              <div class="row-label">
+                <div class="name">长任务回报间隔</div>
+                <span class="help-tip" data-tip="仅定时回报进度，不会中断后台任务">?</span>
+              </div>
+              <div class="row-ctrl">
+                <div id="ddWait" class="dd ctrl-w"></div>
+              </div>
             </div>
           </div>
         </div>
@@ -2810,7 +2983,7 @@
         <div class="section-head">
           <div class="title-with-help">
             <h3 class="section-title">Antigravity 技能手册（SKILL.md）</h3>
-            <span class="help-tip" data-tip="给主模型看的使用说明，保存后新对话生效">?</span>
+            <span class="help-tip" data-tip="给主模型看的使用规范，保存后新对话生效">?</span>
           </div>
           <div class="row-ctrl">
             <button id="btnResetSkill" class="btn link" type="button">恢复默认</button>
@@ -2823,7 +2996,7 @@
         <div class="section-head">
           <div class="title-with-help">
             <h3 class="section-title">Codex 追加提示词</h3>
-            <span class="help-tip" data-tip="开启后附加给 Codex 的规则，保存后下轮生效">?</span>
+            <span class="help-tip" data-tip="开启后附加给 Codex 的执行约束，保存后下轮生效">?</span>
           </div>
           <div class="row-ctrl">
             <button id="btnResetGuardrails" class="btn link" type="button">恢复默认</button>

@@ -41,7 +41,7 @@ replaceInFile("src/update.ts", /export const DEFAULT_PLUGIN_VERSION = "[^"]+";/,
 replaceInFile("src/app-server.ts", /(title:\s*"hip-agy-codex",\s*\r?\n\s*version:\s*")[^"]+(")/, `$1${nextVersion}$2`);
 replaceInFile("src/ui/index.html", /(<span id="pluginVer" class="ver-tag">)[^<]+(<\/span>)/, `$1${nextVersion}$2`);
 replaceInFile("src/ui/index.html", /(<span id="paneVer" class="ver-tag">)[^<]+(<\/span>)/, `$1${nextVersion}$2`);
-replaceInFile("src/ui/index.html", /(<div id="updateStatusText" class="desc update-status">(?:插件版本 )?v)[^<]+(<\/div>)/, `$1${nextVersion}$2`);
+replaceInFile("src/ui/index.html", /(<(?:div|span) id="updateStatusText"[^>]*>(?:插件版本 )?v)[^<]+(<\/(?:div|span)>)/, `$1${nextVersion}$2`);
 replaceInFile("src/ui/settings.ts", /(const pluginVer = state\.pluginVersion \|\| ")[^"]+(")/, `$1${nextVersion}$2`);
 replaceInFile("src/ui/settings.ts", /(new App\(\{\s*name:\s*"hip-agy-codex",\s*version:\s*")[^"]+(")/, `$1${nextVersion}$2`);
 
