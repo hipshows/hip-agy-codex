@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { killProcessTree, resolveCodexInvocation } from "./codex-path.js";
+import { killProcessTree, resolveCodexInvocationAsync } from "./codex-path.js";
 
 export type RpcId = string | number;
 
@@ -25,7 +25,7 @@ export class CodexAppServerClient {
   private connecting: Promise<void> | null = null;
   private nextId = 1;
   private pending = new Map<string, PendingRpc>();
-  private stdoutBuf = "";
+  private stdoutChunks: string[] = [];
   private stderrRing: string[] = [];
   private onNotification: NotificationHandler;
   private onServerRequest: ServerRequestHandler;
@@ -42,7 +42,15 @@ export class CodexAppServerClient {
   }
 
   isRunning(): boolean {
-    return Boolean(this.child && this.ready && !this.child.killed && this.child.exitCode === null);
+    return Boolean(
+      this.child &&
+        this.ready &&
+        !this.child.killed &&
+        this.child.exitCode === null &&
+        this.child.stdin &&
+        !this.child.stdin.destroyed &&
+        this.child.stdin.writable
+    );
   }
 
   getRecentStderr(): string[] {
@@ -51,7 +59,7 @@ export class CodexAppServerClient {
 
   async ensureConnected(explicitBin?: string): Promise<void> {
     const binKey = (explicitBin || "").trim();
-    if (this.connecting) {
+    while (this.connecting) {
       if (this.activeBinKey === binKey) {
         return this.connecting;
       }
@@ -64,6 +72,7 @@ export class CodexAppServerClient {
       this.close();
     }
 
+    this.activeBinKey = binKey;
     this.connecting = this.startAndHandshake(binKey).finally(() => {
       this.connecting = null;
     });
@@ -72,10 +81,10 @@ export class CodexAppServerClient {
 
   private async startAndHandshake(binKey: string): Promise<void> {
     this.stderrRing = [];
-    this.stdoutBuf = "";
+    this.stdoutChunks = [];
     this.ready = false;
 
-    const inv = resolveCodexInvocation(["app-server", "--stdio"], binKey || undefined);
+    const inv = await resolveCodexInvocationAsync(["app-server", "--stdio"], binKey || undefined);
     const child = spawn(inv.command, inv.args, {
       stdio: ["pipe", "pipe", "pipe"],
       shell: inv.shell,
@@ -91,10 +100,14 @@ export class CodexAppServerClient {
     });
 
     child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => this.handleStdoutChunk(chunk));
+    child.stdout?.on("data", (chunk: string) => {
+      if (this.child !== child) return;
+      this.handleStdoutChunk(chunk);
+    });
 
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
+      if (this.child !== child) return;
       for (const line of chunk.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
@@ -124,7 +137,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "hip-agy-codex",
             title: "hip-agy-codex",
-            version: "0.1.2",
+            version: "0.1.3",
           },
           capabilities: {
             experimentalApi: true,
@@ -150,6 +163,7 @@ export class CodexAppServerClient {
     if (this.child !== child) return;
     this.child = null;
     this.ready = false;
+    this.stdoutChunks = [];
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new Error(reason));
@@ -159,15 +173,35 @@ export class CodexAppServerClient {
   }
 
   private handleStdoutChunk(chunk: string): void {
-    this.stdoutBuf += chunk;
-    let nl = this.stdoutBuf.indexOf("\n");
+    let nl = chunk.indexOf("\n");
+    if (nl === -1) {
+      this.stdoutChunks.push(chunk);
+      return;
+    }
+    // 仅扫描新到达的 chunk，避免大单行 JSON 反复拼接呈 O(N^2)
+    let firstLine = chunk.slice(0, nl);
+    if (this.stdoutChunks.length > 0) {
+      this.stdoutChunks.push(firstLine);
+      firstLine = this.stdoutChunks.join("");
+      this.stdoutChunks = [];
+    }
+    const trimmedFirst = firstLine.trim();
+    if (trimmedFirst) {
+      this.dispatchLine(trimmedFirst);
+    }
+
+    let offset = nl + 1;
+    nl = chunk.indexOf("\n", offset);
     while (nl !== -1) {
-      const rawLine = this.stdoutBuf.slice(0, nl).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+      const rawLine = chunk.slice(offset, nl).trim();
+      offset = nl + 1;
       if (rawLine) {
         this.dispatchLine(rawLine);
       }
-      nl = this.stdoutBuf.indexOf("\n");
+      nl = chunk.indexOf("\n", offset);
+    }
+    if (offset < chunk.length) {
+      this.stdoutChunks.push(chunk.slice(offset));
     }
   }
 
@@ -265,11 +299,15 @@ export class CodexAppServerClient {
 
   notify(method: string, params?: unknown): void {
     if (!this.isRunning()) return;
-    this.writeJson({
-      jsonrpc: "2.0",
-      method,
-      ...(params !== undefined ? { params } : {}),
-    });
+    try {
+      this.writeJson({
+        jsonrpc: "2.0",
+        method,
+        ...(params !== undefined ? { params } : {}),
+      });
+    } catch {
+      /* 子进程关闭瞬间写管道失败时忽略 */
+    }
   }
 
   respondToServerRequest(id: RpcId, result: unknown): void {
@@ -285,17 +323,22 @@ export class CodexAppServerClient {
 
   rejectServerRequest(id: RpcId, code: number, message: string): void {
     if (!this.isRunning()) return;
-    this.writeJson({
-      jsonrpc: "2.0",
-      id,
-      error: { code, message },
-    });
+    try {
+      this.writeJson({
+        jsonrpc: "2.0",
+        id,
+        error: { code, message },
+      });
+    } catch {
+      /* 避免 stdout 回调中同步抛出未捕获异常 */
+    }
   }
 
   close(): void {
     const child = this.child;
     this.child = null;
     this.ready = false;
+    this.stdoutChunks = [];
     const reason = "codex app-server 客户端已主动关闭";
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);

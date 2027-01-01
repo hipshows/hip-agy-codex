@@ -11,7 +11,7 @@ import { applyUpdate, checkForUpdate, readPluginMeta } from "./update.js";
 const SETTINGS_APP_URI = "ui://hip-agy-codex/settings.html";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-function readSettingsAppHtml(): string {
+async function readSettingsAppHtml(): Promise<string> {
   const override = process.env.HIP_AGY_CODEX_APP_HTML;
   const candidates = [
     override,
@@ -20,11 +20,28 @@ function readSettingsAppHtml(): string {
   ].filter((p): p is string => Boolean(p));
 
   for (const filePath of candidates) {
-    if (fs.existsSync(filePath)) {
-      return fs.readFileSync(filePath, "utf8");
+    try {
+      return await fs.promises.readFile(filePath, "utf8");
+    } catch {
+      /* 尝试下一路径 */
     }
   }
   return "<!doctype html><html><body><p>settings-app.html 未找到，请先运行 npm run build。</p></body></html>";
+}
+
+function toPanelMonitorPayload<T extends { usage: { byThread?: unknown; projects?: unknown; recent: unknown[] } }>(
+  monitor: T | null,
+  includeRecent = true
+) {
+  if (!monitor) return null;
+  const { byThread: _bt, projects: _pr, ...restUsage } = monitor.usage;
+  return {
+    ...monitor,
+    usage: {
+      ...restUsage,
+      recent: includeRecent ? restUsage.recent : [],
+    },
+  };
 }
 
 function toTextResult(data: unknown) {
@@ -227,7 +244,7 @@ server.registerTool(
   {
     title: "Codex control",
     description:
-      "Manage threads (status/wait/steer/interrupt/compact/revert/archive) or hot-update config & guardrails (config_set/reset_guardrails).",
+      "Manage threads (status/wait/steer/interrupt/compact/revert/close/archive) or hot-update config & guardrails (config_set/reset_guardrails).",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -242,6 +259,7 @@ server.registerTool(
         "interrupt",
         "compact",
         "revert",
+        "close",
         "archive",
         "config_set",
         "reset_guardrails",
@@ -315,14 +333,16 @@ server.registerTool(
       ui: { resourceUri: SETTINGS_APP_URI },
       "com.google.antigravity/ui": {
         entrypoints: [
-          { type: "aux_pane", title: "hip-agy-codex" },
+          { type: "aux_pane", title: "hip-agy-codex", hideFloatingComposer: true },
           { type: "global", title: "hip-agy-codex" },
         ],
       },
     },
   },
   async () => {
-    const state = await service.getPanelState();
+    // 毫秒级返回本地快照，剔除面板未用大字段，避免打开面板时同步起子进程/查外网导致卡在「正在加载」
+    const state = service.getPanelStateFast();
+    const monitor = toPanelMonitorPayload(service.getMonitorStateFast({ limit: 200 }), true);
     return {
       content: [
         {
@@ -330,7 +350,10 @@ server.registerTool(
           text: `hip-agy-codex 面板已打开（模型: ${state.config.model || "默认"}, 深度: ${state.config.effort || "默认"}, 审批: ${state.config.approvalsReviewer}）。`,
         },
       ],
-      structuredContent: state as unknown as Record<string, unknown>,
+      structuredContent: {
+        ...state,
+        monitor,
+      } as unknown as Record<string, unknown>,
     };
   }
 );
@@ -342,16 +365,99 @@ server.registerTool(
   "app_get_settings",
   {
     title: "Get panel state",
-    description: "App-only: fetch live Codex account, models, and hot config.",
-    inputSchema: {},
+    description: "App-only: fetch live Codex account, models, hot config, and usage monitor.",
+    inputSchema: {
+      includeRecent: z.boolean().optional(),
+    },
     _meta: { ui: { visibility: ["app"] } },
   },
-  async () => {
+  async (args) => {
+    const includeRecent = args?.includeRecent !== false;
+    // 串行等待 getPanelState() 完成首连握手，再查询远端线程列表，避免冷启动首开漏拉会话
     const state = await service.getPanelState();
+    const rawMonitor = await service.getMonitorState({ limit: includeRecent ? 200 : 1 }).catch(() => null);
+    const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
     return {
       content: [{ type: "text" as const, text: "ok" }],
-      structuredContent: state as unknown as Record<string, unknown>,
+      structuredContent: {
+        ...state,
+        ...(monitor ? { monitor } : {}),
+      } as unknown as Record<string, unknown>,
     };
+  }
+);
+
+server.registerTool(
+  "app_get_monitor",
+  {
+    title: "Get usage & thread monitor",
+    description: "App-only: fetch usage stats by model/thread, recent turn metrics, and active thread locks.",
+    inputSchema: {
+      threadId: z.string().optional(),
+      project: z.string().optional(),
+      model: z.string().optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+      includeRecent: z.boolean().optional(),
+      recentOnly: z.boolean().optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async (args) => {
+    try {
+      if (args?.recentOnly && args.threadId) {
+        const recent = service.ledger.recentForThread(args.threadId, args.limit ?? 200);
+        return {
+          content: [{ type: "text" as const, text: "ok" }],
+          structuredContent: { usage: { recent } },
+        };
+      }
+      const includeRecent = args?.includeRecent !== false;
+      const rawMonitor = await service.getMonitorState({
+        threadId: args?.threadId,
+        project: args?.project,
+        model: args?.model,
+        limit: includeRecent ? (args?.limit ?? 80) : 1,
+      });
+      const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
+      return {
+        content: [{ type: "text" as const, text: "ok" }],
+        structuredContent: monitor as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return toErrorResult(err);
+    }
+  }
+);
+
+server.registerTool(
+  "app_manage_thread",
+  {
+    title: "Manage Codex thread",
+    description: "App-only: close (release lock), archive, or delete a Codex thread from panel UI.",
+    inputSchema: {
+      action: z.enum(["close", "archive", "delete"]),
+      threadId: z.string().optional(),
+      threadIds: z.array(z.string()).optional(),
+      includeRecent: z.boolean().optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async (args) => {
+    try {
+      const includeRecent = args?.includeRecent !== false;
+      const res = await service.manageThread(args);
+      const rawMonitor = await service.getMonitorState({ limit: includeRecent ? 200 : 1 }).catch(() => null);
+      const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
+      return {
+        content: [{ type: "text" as const, text: "ok" }],
+        structuredContent: {
+          ...res,
+          ...(monitor ? { monitor } : {}),
+        } as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return toErrorResult(err);
+    }
   }
 );
 
@@ -513,13 +619,16 @@ server.registerResource(
       {
         uri: SETTINGS_APP_URI,
         mimeType: "text/html;profile=mcp-app",
-        text: readSettingsAppHtml(),
+        text: await readSettingsAppHtml(),
       },
     ],
   })
 );
 
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   service.close();
   process.exit(0);
 }
@@ -528,6 +637,12 @@ process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 process.stdin.on("end", shutdown);
 process.stdin.on("close", shutdown);
+process.stdout.on("error", (err) => {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  if (code === "EPIPE" || code === "ERR_STREAM_DESTROYED") {
+    shutdown();
+  }
+});
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

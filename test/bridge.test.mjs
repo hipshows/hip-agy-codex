@@ -73,7 +73,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(init.serverInfo.name, "hip-agy-codex");
     client.notify("notifications/initialized", {});
 
-    // 1. 验证工具列表与可见性隔离（6 个去重模型工具 + 5 个 app-only 工具）
+    // 1. 验证工具列表与可见性隔离（6 个去重模型工具 + 7 个 app-only 工具）
     const toolsRes = await client.request("tools/list", {});
     const tools = toolsRes.tools;
     const byName = new Map(tools.map((t) => [t.name, t]));
@@ -81,6 +81,8 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     const modelTools = ["info", "chat", "review", "control", "respond", "settings"];
     const appTools = [
       "app_get_settings",
+      "app_get_monitor",
+      "app_manage_thread",
       "app_save_settings",
       "app_reset_guardrails",
       "app_check_update",
@@ -95,6 +97,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(byName.get("settings").annotations?.readOnlyHint, true);
     assert.equal(byName.get("chat").annotations?.readOnlyHint, false);
     assert.equal(byName.get("info").inputSchema.properties.fullReply.type, "boolean");
+    assert.ok(byName.get("control").inputSchema.properties.action.enum.includes("close"));
     for (const name of ["chat", "review", "control", "respond"]) {
       const wait = byName.get(name).inputSchema.properties.waitSeconds;
       assert.equal(wait.minimum, 0);
@@ -106,6 +109,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(settingsTool._meta?.ui?.resourceUri, "ui://hip-agy-codex/settings.html");
     assert.equal(settingsTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.length, 2);
     assert.equal(settingsTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0]?.title, "hip-agy-codex");
+    assert.equal(settingsTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0]?.hideFloatingComposer, true);
 
     for (const appToolName of appTools) {
       const t = byName.get(appToolName);
@@ -124,7 +128,13 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     const html = uiRead.contents[0].text;
     assert.ok(html.includes("<script>") && !html.includes("<!--__INLINE_SCRIPT__-->"), "UI script not inlined");
     assert.ok(html.includes("<title>hip-agy-codex</title>"));
-    assert.ok(html.includes('data-tab="general"') && html.includes('data-tab="safety"') && html.includes('data-tab="prompt"') && html.includes('data-tab="system"'));
+    assert.ok(html.includes('data-tab="general"') && html.includes('data-tab="usage"') && html.includes('data-tab="safety"') && html.includes('data-tab="prompt"') && !html.includes('data-tab="system"'));
+    assert.ok(html.includes('id="paneRoot"') && html.includes('id="globalRoot"') && html.includes('id="threadCtxMenu"'));
+    assert.ok(html.includes('data-panetab="main"') && html.includes('data-panetab="quick"') && html.includes("实时监控") && html.includes("pane-tab-icon"));
+    assert.ok(html.includes('id="paneQuotaBars"') && html.includes('id="paneVer"') && html.includes("brand-logo") && html.includes("help-tip") && html.includes("ctx-active"));
+    assert.ok(html.indexOf("系统设置") < html.indexOf("数据统计"), "系统设置 should appear above 数据统计");
+    assert.ok(!html.includes('btnToggleMode') && !html.includes('subtab-btn') && !html.includes('btnPaneReleaseAll') && !html.includes('configPathText') && !html.includes('tabLockBadge') && !html.includes("点选即生效") && !html.includes("点选即热生效"));
+    assert.ok(html.includes(">详细<") && !html.includes(">详尽<") && html.includes("调用详情"));
     assert.ok(html.includes('data-verbosity="low"') && html.includes('data-verbosity="medium"') && html.includes('data-verbosity="high"'));
     assert.ok(html.includes('data-pct="5"') && html.includes('data-pct="10"') && html.includes('data-pct="20"'));
     assert.ok(!html.includes('data-pct="15"'), "Legacy 15% preset should be removed");
@@ -490,7 +500,7 @@ test("bridge service regression checks", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hip-agy-codex-service-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   await esbuild.build({
-    entryPoints: ["service.ts", "config.ts"].map((file) => path.join(rootDir, "src", file)),
+    entryPoints: ["service.ts", "config.ts", "usage-ledger.ts"].map((file) => path.join(rootDir, "src", file)),
     bundle: true,
     platform: "node",
     target: "node20",
@@ -500,12 +510,14 @@ test("bridge service regression checks", async (t) => {
   });
   const { CodexBridgeService } = await import(pathToFileURL(path.join(tmpDir, "service.mjs")).href);
   const { ConfigStore, defaultConfig } = await import(pathToFileURL(path.join(tmpDir, "config.mjs")).href);
+  const { UsageLedger } = await import(pathToFileURL(path.join(tmpDir, "usage-ledger.mjs")).href);
   const bridge = (cfg = {}) => new CodexBridgeService({ load: () => ({ ...defaultConfig(), ...cfg }) });
 
   await t.test("stdin errors reject the handshake and disconnect only once", async (t) => {
     const { client, state } = bridge();
     const disconnect = t.mock.method(state, "onDisconnect");
     const connecting = client.ensureConnected(process.execPath);
+    while (!client.child) await new Promise((r) => setTimeout(r, 5));
     const child = client.child;
     const closed = new Promise((resolve) => child.once("close", resolve));
     child.kill();
@@ -612,8 +624,10 @@ test("bridge service regression checks", async (t) => {
     };
     assert.equal((await svc.control({ ...compact, waitSeconds: 0.01 })).settled, false);
     assert.equal(state.waiters.size, 0);
+    state.handleNotification("turn/completed", { threadId: "t", turn: { id: "c1", status: "completed" } });
     assert.equal((await svc.control({ ...compact, waitSeconds: 0 })).settled, false);
     assert.equal(state.waiters.size, 0);
+    state.handleNotification("turn/completed", { threadId: "t", turn: { id: "c2", status: "completed" } });
     svc.rpc = async () => { throw new Error("RPC failed"); };
     await assert.rejects(svc.control(compact), /RPC failed/);
     assert.equal(state.waiters.size, 0);
@@ -701,5 +715,386 @@ test("bridge service regression checks", async (t) => {
     assert.equal(calls.find(([m]) => m === "thread/resume")[1].config.model_verbosity, "low");
     const reviewStart = calls.filter(([m]) => m === "thread/start")[1][1];
     assert.deepEqual(reviewStart.config, { model_verbosity: "low", model_reasoning_effort: "medium" });
+  });
+
+  await t.test("control(close) and manageThread(archive/delete) respect active locks and release idle threads", async () => {
+    const svc = bridge();
+    const calls = [];
+    svc.client.isRunning = () => true;
+    svc.rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "thread/loaded/list") return { data: ["idle-a", "busy-b", "remote-c"] };
+      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
+      return {};
+    };
+    svc.state.getOrCreate("idle-a", { loaded: true, cwd: rootDir, model: "gpt-6.3-astra" });
+    svc.state.markTurnStarting("busy-b", "turn-1");
+
+    await assert.rejects(() => svc.control({ action: "close", threadId: "busy-b" }), /活动任务/);
+    const batch = await svc.control({ action: "close" });
+    assert.deepEqual(batch.closed.sort(), ["idle-a", "remote-c"]);
+    assert.deepEqual(batch.skippedActive, ["busy-b"]);
+    assert.equal(svc.state.get("idle-a").loaded, false);
+
+    svc.state.getOrCreate("del-d", { loaded: true, cwd: rootDir });
+    await assert.rejects(() => svc.manageThread({ action: "delete", threadId: "busy-b" }), /活动任务/);
+    await svc.manageThread({ action: "delete", threadId: "del-d" });
+    assert.equal(svc.state.get("del-d"), undefined);
+    assert.ok(calls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "del-d"));
+    assert.ok(calls.some(([m, p]) => m === "thread/delete" && p.threadId === "del-d"));
+
+    svc.state.getOrCreate("arch-e", { loaded: true, cwd: rootDir });
+    await svc.manageThread({ action: "archive", threadId: "arch-e" });
+    assert.equal(svc.state.get("arch-e"), undefined);
+    assert.ok(calls.some(([m, p]) => m === "thread/archive" && p.threadId === "arch-e"));
+  });
+
+  await t.test("usage ledger records incremental tokens, cache rate, TTFT, tool-adjusted speed, and monitor state", async () => {
+    const ledgerDir = path.join(tmpDir, "ledger-case");
+    const svc = new CodexBridgeService(new ConfigStore(ledgerDir));
+    let now = 10_000;
+    const origNow = Date.now;
+    Date.now = () => now;
+    try {
+      // 模拟恢复的老会话：首轮收到历史累计 total=50000，本步 last=2000，不应把 50000 错算成单轮增量
+      svc.state.getOrCreate("t-1", { loaded: true, cwd: path.join(rootDir, "proj-alpha"), model: "gpt-6.3-astra" });
+      svc.state.markTurnStarting("t-1", "turn-1");
+      now += 1500;
+      svc.state.handleNotification("item/reasoning/summaryTextDelta", { threadId: "t-1", delta: "thinking" });
+      // 中间跑了 10 秒命令，计算 tok/s 时应扣除命令耗时
+      svc.state.handleNotification("item/started", { threadId: "t-1", item: { id: "cmd-1", type: "commandExecution" } });
+      now += 10_000;
+      svc.state.handleNotification("item/completed", { threadId: "t-1", item: { id: "cmd-1", type: "commandExecution", command: "cargo test", exitCode: 0 } });
+      now += 500;
+      svc.state.handleNotification("item/agentMessage/delta", { threadId: "t-1", itemId: "m1", delta: "done" });
+      svc.state.handleNotification("thread/tokenUsage/updated", {
+        threadId: "t-1",
+        tokenUsage: {
+          total: { inputTokens: 48000, cachedInputTokens: 40000, outputTokens: 2000, reasoningOutputTokens: 500, totalTokens: 50000 },
+          last: { inputTokens: 1800, cachedInputTokens: 1620, outputTokens: 200, reasoningOutputTokens: 100, totalTokens: 2000 },
+        },
+      });
+      svc.state.handleNotification("turn/completed", { threadId: "t-1", turn: { id: "turn-1", status: "completed" } });
+
+      // 第二轮增量消耗：total 从 50000 涨到 55000（+5000）
+      now += 1000;
+      svc.state.markTurnStarting("t-1", "turn-2");
+      now += 1000;
+      svc.state.handleNotification("item/agentMessage/delta", { threadId: "t-1", itemId: "m2", delta: "ok" });
+      now += 1000;
+      svc.state.handleNotification("thread/tokenUsage/updated", {
+        threadId: "t-1",
+        tokenUsage: {
+          total: { inputTokens: 52500, cachedInputTokens: 44000, outputTokens: 2500, reasoningOutputTokens: 700, totalTokens: 55000 },
+          last: { inputTokens: 4500, cachedInputTokens: 4000, outputTokens: 500, reasoningOutputTokens: 200, totalTokens: 5000 },
+        },
+      });
+      svc.state.handleNotification("turn/completed", { threadId: "t-1", turn: { id: "turn-2", status: "completed" } });
+    } finally {
+      Date.now = origNow;
+    }
+
+    svc.client.isRunning = () => true;
+    svc.rpc = async (method) => {
+      if (method === "thread/loaded/list") return { data: ["t-1"] };
+      if (method === "thread/list") {
+        return { data: [{ id: "t-1", name: "Alpha Task", cwd: path.join(rootDir, "proj-alpha"), updatedAt: 1000 }] };
+      }
+      return {};
+    };
+
+    const mon = await svc.getMonitorState({ limit: 10 });
+    assert.equal(mon.loadedCount, 1);
+    assert.equal(mon.usage.totals.turns, 2);
+    assert.equal(mon.usage.totals.totalTokens, 7000);
+    assert.equal(mon.usage.totals.avgTtftMs, 1250);
+    assert.equal(mon.usage.byModel.length, 1);
+    assert.equal(mon.usage.byModel[0].model, "gpt-6.3-astra");
+    assert.equal(mon.usage.byModel[0].avgTtftMs, 1250);
+    // 第一轮（列表第二项，因为 recent 倒序）：TTFT=1500ms，总耗时 12000ms 但扣掉 10000ms 命令耗时 -> genMs=2000ms，200/2s = 100 tok/s
+    const turn1 = mon.usage.recent[1];
+    assert.equal(turn1.ttftMs, 1500);
+    assert.equal(turn1.totalTokens, 2000);
+    assert.equal(turn1.outputTokens, 200);
+    assert.equal(turn1.cacheRate, 90);
+    assert.equal(turn1.tokPerSec, 100);
+    // 第二轮：input=4500, cached=4000, output=500, total=5000, genMs=2000 -> 250 tok/s
+    const turn2 = mon.usage.recent[0];
+    assert.equal(turn2.totalTokens, 5000);
+    assert.equal(turn2.tokPerSec, 250);
+    assert.equal(mon.threads[0].title, "Alpha Task");
+    assert.equal(mon.threads[0].loaded, true);
+    assert.equal(mon.threads[0].totalTokens, 7000);
+
+    // 验证重启后可从 usage-ledger.jsonl 恢复历史统计
+    const svcReloaded = new CodexBridgeService(new ConfigStore(ledgerDir));
+    const reloadedSummary = svcReloaded.ledger.summarize();
+    assert.equal(reloadedSummary.totals.turns, 2);
+    assert.equal(reloadedSummary.totals.totalTokens, 7000);
+  });
+
+  await t.test("first-turn multi-step tokens and overlapping tool+approval pauses are accounted accurately", () => {
+    const ledgerDir = path.join(tmpDir, "ledger-overlap");
+    const svc = new CodexBridgeService(new ConfigStore(ledgerDir));
+    let now = 50_000;
+    const origNow = Date.now;
+    Date.now = () => now;
+    try {
+      svc.state.getOrCreate("t-new", { loaded: true, cwd: rootDir, model: "gpt-6.3-astra" });
+      svc.state.markTurnStarting("t-new", "turn-1");
+      now += 1000; // 1s 模型思考
+      // 两个完全重叠的并行工具（各 6s），中间叠加审批等待（4s），总墙钟暂停应为 6s 而非 16s
+      svc.state.handleNotification("item/started", { threadId: "t-new", item: { id: "cmd-a", type: "commandExecution" } });
+      svc.state.handleNotification("item/started", { threadId: "t-new", item: { id: "cmd-b", type: "mcpToolCall" } });
+      now += 1000;
+      svc.state.handleServerRequest(
+        { respondToServerRequest() {}, rejectServerRequest() {} },
+        "req-1",
+        "item/commandExecution/requestApproval",
+        { threadId: "t-new", command: "npm test" }
+      );
+      now += 4000;
+      svc.state.handleNotification("serverRequest/resolved", { threadId: "t-new", requestId: "req-1" });
+      now += 1000;
+      svc.state.handleNotification("item/completed", { threadId: "t-new", item: { id: "cmd-a", type: "commandExecution" } });
+      svc.state.handleNotification("item/completed", { threadId: "t-new", item: { id: "cmd-b", type: "mcpToolCall" } });
+      // 第 1 次模型调用
+      svc.state.handleNotification("thread/tokenUsage/updated", {
+        threadId: "t-new",
+        tokenUsage: {
+          total: { inputTokens: 70, cachedInputTokens: 0, outputTokens: 30, reasoningOutputTokens: 0, totalTokens: 100 },
+          last: { inputTokens: 70, cachedInputTokens: 0, outputTokens: 30, reasoningOutputTokens: 0, totalTokens: 100 },
+        },
+      });
+      now += 3000; // 再生成 3s（整轮总耗时 10s，暂停并集 6s => genMs = 4s）
+      // 第 2 次模型调用
+      svc.state.handleNotification("thread/tokenUsage/updated", {
+        threadId: "t-new",
+        tokenUsage: {
+          total: { inputTokens: 140, cachedInputTokens: 70, outputTokens: 60, reasoningOutputTokens: 0, totalTokens: 200 },
+          last: { inputTokens: 70, cachedInputTokens: 70, outputTokens: 30, reasoningOutputTokens: 0, totalTokens: 100 },
+        },
+      });
+      svc.state.handleNotification("item/agentMessage/delta", { threadId: "t-new", itemId: "m1", delta: "ok" });
+      svc.state.handleNotification("turn/completed", { threadId: "t-new", turn: { id: "turn-1", status: "completed" } });
+    } finally {
+      Date.now = origNow;
+    }
+
+    const rec = svc.ledger.summarize().recent[0];
+    assert.equal(rec.inputTokens, 140);
+    assert.equal(rec.outputTokens, 60);
+    assert.equal(rec.totalTokens, 200);
+    assert.equal(rec.genMs, 4000);
+    assert.equal(rec.tokPerSec, 15);
+    assert.equal(svc.state.getSessionTokenTotals().total, 200);
+  });
+
+  await t.test("pendingRequests clear on terminal turn/error/close and interrupt waits during waiting_approval", async () => {
+    const svc = bridge();
+    svc.state.markTurnStarting("t-int", "turn-1");
+    svc.state.handleServerRequest(
+      { respondToServerRequest() {}, rejectServerRequest() {} },
+      "req-9",
+      "item/commandExecution/requestApproval",
+      { threadId: "t-int", command: "rm -rf /tmp/x" }
+    );
+    assert.equal(svc.state.hasActiveWork(), true);
+
+    svc.rpc = async (method) => {
+      if (method === "turn/interrupt") {
+        setTimeout(() => {
+          svc.state.handleNotification("turn/completed", { threadId: "t-int", turn: { id: "turn-1", status: "interrupted" } });
+        }, 15);
+      }
+      return {};
+    };
+    const summary = await svc.control({ action: "interrupt", threadId: "t-int" });
+    assert.equal(summary.status, "interrupted");
+    assert.equal(svc.state.hasActiveWork(), false);
+
+    // 致命 error(willRetry=false) 同样释放挂起的 compact 等待与审批锁
+    svc.state.getOrCreate("t-cmp", { loaded: true });
+    svc.rpc = async (method) => {
+      if (method === "thread/compact/start") {
+        setTimeout(() => {
+          svc.state.handleNotification("error", { threadId: "t-cmp", willRetry: false, error: { message: "compact boom" } });
+        }, 15);
+      }
+      return {};
+    };
+    const cmp = await svc.control({ action: "compact", threadId: "t-cmp", waitSeconds: 5 });
+    assert.equal(cmp.settled, true);
+    assert.equal(cmp.status, "failed");
+    assert.equal(cmp.error, "compact boom");
+  });
+
+  await t.test("per-thread lock prevents close/chat race and guardrails hot-sync handles close+disable and review", async () => {
+    let cfg = { ...defaultConfig(), guardrailsEnabled: true, guardrailsText: "RULE_A" };
+    const svc = new CodexBridgeService({ load: () => cfg });
+    const calls = [];
+    let releaseUnsubscribe;
+    svc.client.isRunning = () => true;
+    svc.rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "thread/start") return { thread: { id: "t-sync", cwd: rootDir }, model: "gpt-6.3-astra" };
+      if (method === "thread/resume") return { thread: { id: "t-sync", cwd: rootDir }, model: "gpt-6.3-astra" };
+      if (method === "thread/unsubscribe") {
+        await new Promise((r) => {
+          releaseUnsubscribe = r;
+        });
+        return { status: "unsubscribed" };
+      }
+      if (method === "review/start") return { turn: { id: "rev-1" }, reviewThreadId: "t-sync" };
+      return { turn: { id: `turn-${calls.length}` } };
+    };
+
+    await svc.chat({ prompt: "first", waitSeconds: 0 });
+    svc.state.handleNotification("turn/completed", { threadId: "t-sync", turn: { id: svc.state.get("t-sync").activeTurnId, status: "completed" } });
+
+    // 交错 close 与 chat：chat 必须等待 unsubscribe 完成后再 resume+start，不会丢掉 inProgress
+    const closePromise = svc.control({ action: "close", threadId: "t-sync" });
+    const chatPromise = svc.chat({ prompt: "second", threadId: "t-sync", waitSeconds: 0 });
+    while (!releaseUnsubscribe) await new Promise((r) => setTimeout(r, 2));
+    releaseUnsubscribe();
+    await Promise.all([closePromise, chatPromise]);
+    assert.equal(svc.state.get("t-sync").status, "inProgress");
+    // 提示词未变时 close 后 resume 不应重复注入，保留 Prompt Cache
+    assert.equal(calls.filter(([m]) => m === "thread/inject_items").length, 0);
+
+    svc.state.handleNotification("turn/completed", { threadId: "t-sync", turn: { id: svc.state.get("t-sync").activeTurnId, status: "completed" } });
+    // 关闭线程后关闭 guardrailsEnabled，再恢复续聊应注入禁用指令
+    svc.rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "thread/resume") return { thread: { id: "t-sync", cwd: rootDir }, model: "gpt-6.3-astra" };
+      if (method === "review/start") return { turn: { id: "rev-2" }, reviewThreadId: "t-sync" };
+      return { turn: { id: `turn-${calls.length}` } };
+    };
+    await svc.control({ action: "close", threadId: "t-sync" });
+    cfg = { ...cfg, guardrailsEnabled: false };
+    await svc.chat({ prompt: "third", threadId: "t-sync", waitSeconds: 0 });
+    const disableInjects = calls.filter(([m]) => m === "thread/inject_items");
+    assert.equal(disableInjects.length, 1);
+    assert.match(disableInjects[0][1].items[0].content[0].text, /disabled/);
+
+    svc.state.handleNotification("turn/completed", { threadId: "t-sync", turn: { id: svc.state.get("t-sync").activeTurnId, status: "completed" } });
+    // 重新启用并修改提示词后对已有线程 review 应同步注入
+    cfg = { ...cfg, guardrailsEnabled: true, guardrailsText: "RULE_B" };
+    await svc.review({ threadId: "t-sync", target: "uncommitted", waitSeconds: 0 });
+    assert.equal(calls.filter(([m]) => m === "thread/inject_items").length, 2);
+  });
+
+  await t.test("UsageLedger merges concurrent multi-window writes on compaction and block mode fails closed on quota error", async () => {
+    const sharedDir = path.join(tmpDir, "ledger-multi");
+    const ledgerA = new UsageLedger(sharedDir);
+    const ledgerB = new UsageLedger(sharedDir);
+    const mk = (i, tid) => ({
+      ts: 1000 + i,
+      threadId: tid,
+      turnId: `t-${i}`,
+      cwd: rootDir,
+      project: "agy-Codex",
+      model: "gpt-6.3-astra",
+      status: "completed",
+      durationMs: 1000,
+      ttftMs: 200,
+      genMs: 800,
+      inputTokens: 100,
+      cachedTokens: 80,
+      outputTokens: 20,
+      totalTokens: 120,
+      cacheRate: 80,
+      tokPerSec: 25,
+    });
+    for (let i = 0; i < 1798; i++) ledgerA.record(mk(i, "win-a"));
+    ledgerB.record(mk(1799, "win-b"));
+    ledgerA.record(mk(1800, "win-a"));
+    ledgerA.record(mk(1801, "win-a")); // 触发压缩，必须保留 win-b 刚追加的记录
+    const summaryB = ledgerB.summarize({ threadId: "win-b" });
+    assert.equal(summaryB.totals.turns, 1);
+
+    // block 模式下额度查询失败应明确阻断，传 ignoreQuotaGuard=true 仍可放行
+    const svcBlock = bridge({ quotaGuardEnabled: true, quotaGuardMode: "block" });
+    svcBlock.rpc = async (method) => {
+      if (method === "account/rateLimits/read") throw new Error("timeout");
+      if (method === "thread/start") return { thread: { id: "t-ok", cwd: rootDir } };
+      return { turn: { id: "turn-ok" } };
+    };
+    const blocked = await svcBlock.chat({ prompt: "hi", waitSeconds: 0 });
+    assert.equal(blocked.status, "blocked_by_quota");
+    const bypassed = await svcBlock.chat({ prompt: "hi", ignoreQuotaGuard: true, waitSeconds: 0 });
+    assert.equal(bypassed.threadId, "t-ok");
+  });
+
+  await t.test("close/resume resets usage baseline, compact holds active lock, delete failure unloads, and thread/deleted cleans up", async () => {
+    const ledgerDir = path.join(tmpDir, "ledger-handoff");
+    const svc = new CodexBridgeService(new ConfigStore(ledgerDir));
+    svc.client.isRunning = () => true;
+    svc.state.getOrCreate("t-hand", { loaded: true, cwd: rootDir, model: "gpt-6.3-astra" });
+    svc.state.markTurnStarting("t-hand", "turn-1");
+    svc.state.handleNotification("thread/tokenUsage/updated", {
+      threadId: "t-hand",
+      tokenUsage: {
+        total: { inputTokens: 40000, cachedInputTokens: 30000, outputTokens: 10000, reasoningOutputTokens: 0, totalTokens: 50000 },
+        last: { inputTokens: 40000, cachedInputTokens: 30000, outputTokens: 10000, reasoningOutputTokens: 0, totalTokens: 50000 },
+      },
+    });
+    svc.state.handleNotification("turn/completed", { threadId: "t-hand", turn: { id: "turn-1", status: "completed" } });
+
+    // 释放给 Codex Desktop，外部累计涨到 203000（本轮仅 3000），回到插件续聊不得把外部 150000 算进本轮
+    svc.state.markUnloaded("t-hand");
+    svc.state.markTurnStarting("t-hand", "turn-2");
+    svc.state.handleNotification("thread/tokenUsage/updated", {
+      threadId: "t-hand",
+      tokenUsage: {
+        total: { inputTokens: 192500, cachedInputTokens: 170000, outputTokens: 10500, reasoningOutputTokens: 0, totalTokens: 203000 },
+        last: { inputTokens: 2500, cachedInputTokens: 2000, outputTokens: 500, reasoningOutputTokens: 0, totalTokens: 3000 },
+      },
+    });
+    svc.state.handleNotification("turn/completed", { threadId: "t-hand", turn: { id: "turn-2", status: "completed" } });
+    assert.equal(svc.ledger.recentForThread("t-hand", 1)[0].totalTokens, 3000);
+
+    // compact 启动期间应立即进入活动保护，禁止并发 close
+    let releaseCompactRpc;
+    svc.state.getOrCreate("t-cmp2", { loaded: true });
+    svc.rpc = async (method) => {
+      if (method === "thread/compact/start") {
+        await new Promise((r) => {
+          releaseCompactRpc = r;
+        });
+      }
+      return {};
+    };
+    const cmpP = svc.control({ action: "compact", threadId: "t-cmp2", waitSeconds: 0 });
+    while (!releaseCompactRpc) await new Promise((r) => setTimeout(r, 2));
+    assert.equal(svc.state.hasActiveWork(), true);
+    assert.equal(svc.state.hasActiveWork(svc.state.get("t-cmp2")), true);
+    releaseCompactRpc();
+    await cmpP;
+    assert.equal(svc.state.hasActiveWork(svc.state.get("t-cmp2")), true);
+    svc.state.handleNotification("turn/completed", { threadId: "t-cmp2", turn: { id: "cmp", status: "completed" } });
+    assert.equal(svc.state.hasActiveWork(), false);
+
+    // delete 失败时若 unsubscribe 已成功，本地必须立刻 markUnloaded 避免下次续聊漏 resume
+    svc.state.getOrCreate("t-del-fail", { loaded: true, cwd: rootDir });
+    svc.rpc = async (method) => {
+      if (method === "thread/delete") throw new Error("delete failed");
+      return { status: "unsubscribed" };
+    };
+    await assert.rejects(() => svc.manageThread({ action: "delete", threadId: "t-del-fail" }), /delete failed/);
+    assert.equal(svc.state.get("t-del-fail").loaded, false);
+
+    // thread/deleted 通知清理派生子会话
+    svc.state.getOrCreate("t-child", { loaded: true });
+    svc.state.handleNotification("thread/deleted", { threadId: "t-child" });
+    assert.equal(svc.state.get("t-child"), undefined);
+
+    // 列表态 control(status) 对已卸载空闲线程省略 reply
+    svc.state.getOrCreate("t-idle", { loaded: false });
+    svc.state.get("t-idle").lastReply = "LONG_OLD_REPLY";
+    svc.state.get("t-idle").lastReplyOrigLen = 14;
+    const stList = await svc.control({ action: "status" });
+    const idleEntry = stList.threads.find((x) => x.threadId === "t-idle");
+    assert.equal(idleEntry.reply, undefined);
   });
 });

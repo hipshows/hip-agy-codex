@@ -1,4 +1,5 @@
 import type { CodexAppServerClient, RpcId } from "./app-server.js";
+import { extractProjectName, type TurnMetricRecord } from "./usage-ledger.js";
 
 export type TurnRuntimeStatus =
   | "idle"
@@ -29,6 +30,14 @@ export interface CompactTokenUsage {
   contextWindow?: number | null;
 }
 
+interface RawUsageSnapshot {
+  input: number;
+  cached: number;
+  output: number;
+  reasoning: number;
+  total: number;
+}
+
 export interface ThreadRuntime {
   threadId: string;
   cwd: string;
@@ -41,13 +50,24 @@ export interface ThreadRuntime {
   activeTurnId: string | null;
   lastTurnId: string | null;
   status: TurnRuntimeStatus;
-  agentTextByItem: Map<string, string>;
+  agentTextByItem: Map<string, { text: string; origLen: number }>;
   fileChangePathsByItem: Map<string, string[]>;
   lastReply: string;
+  lastReplyOrigLen: number;
   reviewOutput: string | null;
+  reviewOutputOrigLen: number;
   changedFiles: Set<string>;
   recentActions: string[];
   tokenUsage: CompactTokenUsage | null;
+  rawTotalUsage: RawUsageSnapshot | null;
+  rawLastUsage: RawUsageSnapshot | null;
+  turnStartedAt: number | null;
+  turnFirstDeltaAt: number | null;
+  turnBaseUsage: RawUsageSnapshot | null;
+  turnHasUsageUpdate: boolean;
+  activeToolIds: Set<string>;
+  pauseStartedAt: number | null;
+  turnPausedMs: number;
   lastError: string | null;
   pendingRequests: Map<string, PendingServerRequest>;
   updatedAt: number;
@@ -58,14 +78,16 @@ interface Waiter {
   finish: (settled: boolean) => void;
 }
 
-const MAX_ITEM_TEXT_CHARS = 180_000;
+const MAX_ITEM_TEXT_CHARS = 12_000;
 const MAX_RECENT_ACTIONS = 8;
+const MAX_IDLE_UNLOADED_THREADS = 40;
 const VERIFY_HINT = "按源码核验是否存在过度防御、局部视野或过拟合后再采纳";
 
-function truncateText(text: string, limit: number): { text: string; truncated: boolean } {
-  if (text.length <= limit) return { text, truncated: false };
+function truncateText(text: string, limit: number, origLen = text.length): { text: string; truncated: boolean } {
+  const fullLen = Math.max(text.length, origLen);
+  if (fullLen <= limit) return { text, truncated: false };
   return {
-    text: `${text.slice(0, limit)}\n...[已截断，原长 ${text.length} 字符；可用 info(action="read", fullReply=true) 查看完整记录]`,
+    text: `${text.slice(0, limit)}\n...[已截断，原长 ${fullLen} 字符；可用 info(action="read", fullReply=true) 查看完整记录]`,
     truncated: true,
   };
 }
@@ -90,10 +112,63 @@ export class ThreadStateManager {
   private threads = new Map<string, ThreadRuntime>();
   private requestIndex = new Map<string, string>(); // requestId -> threadId
   private waiters = new Set<Waiter>();
+  private inFlightStarts = 0;
+  private sessionTokens = { input: 0, cached: 0, output: 0, total: 0 };
   private onRateLimitsUpdate?: (rateLimits: Record<string, unknown>) => void;
+  private onTurnCompleted?: (record: TurnMetricRecord) => void;
+  private onThreadDeleted?: (threadId: string) => void;
 
-  constructor(opts?: { onRateLimitsUpdate?: (rateLimits: Record<string, unknown>) => void }) {
+  constructor(opts?: {
+    onRateLimitsUpdate?: (rateLimits: Record<string, unknown>) => void;
+    onTurnCompleted?: (record: TurnMetricRecord) => void;
+    onThreadDeleted?: (threadId: string) => void;
+  }) {
     this.onRateLimitsUpdate = opts?.onRateLimitsUpdate;
+    this.onTurnCompleted = opts?.onTurnCompleted;
+    this.onThreadDeleted = opts?.onThreadDeleted;
+  }
+
+  beginTurnStart(): void {
+    this.inFlightStarts += 1;
+  }
+
+  endTurnStart(): void {
+    this.inFlightStarts = Math.max(0, this.inFlightStarts - 1);
+  }
+
+  private syncPauseInterval(st: ThreadRuntime, now = Date.now()): void {
+    const paused = st.activeToolIds.size > 0 || st.pendingRequests.size > 0;
+    if (paused) {
+      if (st.pauseStartedAt === null) st.pauseStartedAt = now;
+    } else if (st.pauseStartedAt !== null) {
+      st.turnPausedMs += Math.max(0, now - st.pauseStartedAt);
+      st.pauseStartedAt = null;
+    }
+  }
+
+  private clearPendingRequests(st: ThreadRuntime, now = Date.now()): void {
+    if (st.pendingRequests.size > 0) {
+      for (const reqId of st.pendingRequests.keys()) {
+        this.requestIndex.delete(reqId);
+      }
+      st.pendingRequests.clear();
+    }
+    this.syncPauseInterval(st, now);
+  }
+
+  private pruneIdleThreads(): void {
+    const idleUnloaded: ThreadRuntime[] = [];
+    for (const st of this.threads.values()) {
+      if (!st.loaded && !this.hasActiveWork(st)) {
+        idleUnloaded.push(st);
+      }
+    }
+    if (idleUnloaded.length <= MAX_IDLE_UNLOADED_THREADS) return;
+    idleUnloaded.sort((a, b) => a.updatedAt - b.updatedAt);
+    const removeCount = idleUnloaded.length - MAX_IDLE_UNLOADED_THREADS;
+    for (let i = 0; i < removeCount; i++) {
+      this.remove(idleUnloaded[i].threadId);
+    }
   }
 
   getOrCreate(threadId: string, init?: Partial<ThreadRuntime>): ThreadRuntime {
@@ -114,10 +189,21 @@ export class ThreadStateManager {
         agentTextByItem: new Map(),
         fileChangePathsByItem: new Map(),
         lastReply: "",
+        lastReplyOrigLen: 0,
         reviewOutput: null,
+        reviewOutputOrigLen: 0,
         changedFiles: new Set(),
         recentActions: [],
         tokenUsage: null,
+        rawTotalUsage: null,
+        rawLastUsage: null,
+        turnStartedAt: null,
+        turnFirstDeltaAt: null,
+        turnBaseUsage: null,
+        turnHasUsageUpdate: false,
+        activeToolIds: new Set(),
+        pauseStartedAt: null,
+        turnPausedMs: 0,
         lastError: null,
         pendingRequests: new Map(),
         updatedAt: Date.now(),
@@ -138,11 +224,41 @@ export class ThreadStateManager {
     return this.threads.get(threadId);
   }
 
+  remove(threadId: string): void {
+    const st = this.threads.get(threadId);
+    if (st) {
+      this.clearPendingRequests(st);
+    }
+    this.threads.delete(threadId);
+  }
+
+  markUnloaded(threadId: string): void {
+    const st = this.threads.get(threadId);
+    if (!st) return;
+    st.loaded = false;
+    st.activeTurnId = null;
+    st.agentTextByItem.clear();
+    st.fileChangePathsByItem.clear();
+    st.activeToolIds.clear();
+    this.clearPendingRequests(st);
+    // 卸载后可能由 Codex Desktop 等外部客户端继续对话，清除原始累计基准以防续聊算错增量
+    st.rawTotalUsage = null;
+    st.rawLastUsage = null;
+    st.turnBaseUsage = null;
+    st.turnHasUsageUpdate = false;
+    if (st.status === "inProgress" || st.status === "waiting_approval") {
+      st.status = "idle";
+    }
+    st.updatedAt = Date.now();
+    this.pruneIdleThreads();
+  }
+
   listTracked(): ThreadRuntime[] {
     return [...this.threads.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   hasActiveWork(thread?: ThreadRuntime): boolean {
+    if (!thread && this.inFlightStarts > 0) return true;
     for (const st of thread ? [thread] : this.threads.values()) {
       if (st.status === "inProgress" || st.status === "waiting_approval" || st.pendingRequests.size > 0) {
         return true;
@@ -159,6 +275,7 @@ export class ThreadStateManager {
     if (turnId && st.initializedTurnId === turnId) {
       return;
     }
+    const now = Date.now();
     st.initializedTurnId = turnId || null;
     st.activeTurnId = turnId;
     st.lastTurnId = turnId;
@@ -166,11 +283,20 @@ export class ThreadStateManager {
     st.agentTextByItem.clear();
     st.fileChangePathsByItem.clear();
     st.lastReply = "";
+    st.lastReplyOrigLen = 0;
     st.reviewOutput = null;
+    st.reviewOutputOrigLen = 0;
     st.changedFiles.clear();
     st.recentActions = [];
+    st.turnStartedAt = now;
+    st.turnFirstDeltaAt = null;
+    st.turnBaseUsage = st.rawTotalUsage ? { ...st.rawTotalUsage } : null;
+    st.turnHasUsageUpdate = false;
+    st.activeToolIds.clear();
+    st.pauseStartedAt = null;
+    st.turnPausedMs = 0;
     st.lastError = null;
-    st.updatedAt = Date.now();
+    st.updatedAt = now;
   }
 
   clearTurnSummary(threadId: string): void {
@@ -180,10 +306,19 @@ export class ThreadStateManager {
     st.activeTurnId = null;
     st.lastTurnId = null;
     st.status = "idle";
+    st.appliedGuardrailsHash = null;
     st.agentTextByItem.clear();
     st.fileChangePathsByItem.clear();
+    st.activeToolIds.clear();
+    this.clearPendingRequests(st);
+    st.rawTotalUsage = null;
+    st.rawLastUsage = null;
+    st.turnBaseUsage = null;
+    st.turnHasUsageUpdate = false;
     st.lastReply = "";
+    st.lastReplyOrigLen = 0;
     st.reviewOutput = null;
+    st.reviewOutputOrigLen = 0;
     st.changedFiles.clear();
     st.recentActions = [];
     st.lastError = null;
@@ -192,7 +327,24 @@ export class ThreadStateManager {
 
   onDisconnect(reason: string): void {
     for (const st of this.threads.values()) {
+      if (st.turnHasUsageUpdate) {
+        const d = this.computeTurnTokenDelta(st);
+        if (d.totalTokens > 0) {
+          this.sessionTokens.input += d.inputTokens;
+          this.sessionTokens.cached += d.cachedTokens;
+          this.sessionTokens.output += d.outputTokens;
+          this.sessionTokens.total += d.totalTokens;
+        }
+      }
       st.loaded = false;
+      st.agentTextByItem.clear();
+      st.fileChangePathsByItem.clear();
+      st.activeToolIds.clear();
+      st.pauseStartedAt = null;
+      st.rawTotalUsage = null;
+      st.rawLastUsage = null;
+      st.turnBaseUsage = null;
+      st.turnHasUsageUpdate = false;
       if (st.status === "inProgress" || st.status === "waiting_approval") {
         st.status = "failed";
         st.activeTurnId = null;
@@ -201,6 +353,7 @@ export class ThreadStateManager {
       st.pendingRequests.clear();
     }
     this.requestIndex.clear();
+    this.pruneIdleThreads();
     // 普通等待可读取断线后的失败状态，压缩等待没有收到完成通知。
     for (const waiter of this.waiters) waiter.finish(waiter.matches());
   }
@@ -235,6 +388,7 @@ export class ThreadStateManager {
             if (st.status === "waiting_approval" && st.pendingRequests.size === 0 && st.activeTurnId) {
               st.status = "inProgress";
             }
+            this.syncPauseInterval(st);
             st.updatedAt = Date.now();
           }
         }
@@ -257,7 +411,15 @@ export class ThreadStateManager {
 
       case "thread/closed":
       case "thread/archived": {
-        st.loaded = false;
+        this.markUnloaded(threadId);
+        this.notifyWaiters(threadId);
+        break;
+      }
+
+      case "thread/deleted": {
+        this.remove(threadId);
+        this.onThreadDeleted?.(threadId);
+        this.notifyWaiters(threadId);
         break;
       }
 
@@ -282,20 +444,38 @@ export class ThreadStateManager {
             .map((c) => asString(c?.path))
             .filter((p): p is string => Boolean(p));
           if (paths.length > 0) st.fileChangePathsByItem.set(itemId, paths);
+        } else if ((itemType === "commandExecution" || itemType === "mcpToolCall") && itemId) {
+          st.activeToolIds.add(itemId);
+          this.syncPauseInterval(st);
+        }
+        break;
+      }
+
+      case "item/reasoning/textDelta":
+      case "item/reasoning/summaryTextDelta":
+      case "item/plan/delta": {
+        if (st.turnStartedAt !== null && st.turnFirstDeltaAt === null) {
+          st.turnFirstDeltaAt = Date.now();
         }
         break;
       }
 
       case "item/agentMessage/delta": {
+        if (st.turnStartedAt !== null && st.turnFirstDeltaAt === null) {
+          st.turnFirstDeltaAt = Date.now();
+        }
         const itemId = asString(params.itemId) ?? "_default";
         const delta = typeof params.delta === "string" ? params.delta : "";
         if (delta) {
-          const prev = st.agentTextByItem.get(itemId) ?? "";
-          if (prev.length < MAX_ITEM_TEXT_CHARS) {
-            const next = (prev + delta).slice(0, MAX_ITEM_TEXT_CHARS);
-            st.agentTextByItem.set(itemId, next);
-            st.lastReply = next;
-          }
+          const prev = st.agentTextByItem.get(itemId) ?? { text: "", origLen: 0 };
+          const origLen = prev.origLen + delta.length;
+          const text =
+            prev.text.length < MAX_ITEM_TEXT_CHARS
+              ? (prev.text + delta).slice(0, MAX_ITEM_TEXT_CHARS)
+              : prev.text;
+          st.agentTextByItem.set(itemId, { text, origLen });
+          st.lastReply = text;
+          st.lastReplyOrigLen = origLen;
         }
         break;
       }
@@ -304,12 +484,18 @@ export class ThreadStateManager {
         const item = params.item as Record<string, unknown> | undefined;
         if (!item) break;
         const itemType = asString(item.type);
+        const itemIdForTiming = asString(item.id);
+        if (itemIdForTiming && st.activeToolIds.delete(itemIdForTiming)) {
+          this.syncPauseInterval(st);
+        }
         if (itemType === "agentMessage") {
           const text = typeof item.text === "string" ? item.text : "";
           const id = asString(item.id) ?? "_default";
           if (text) {
-            st.agentTextByItem.set(id, text.slice(0, MAX_ITEM_TEXT_CHARS));
-            st.lastReply = text.slice(0, MAX_ITEM_TEXT_CHARS);
+            const capped = text.slice(0, MAX_ITEM_TEXT_CHARS);
+            st.agentTextByItem.set(id, { text: capped, origLen: text.length });
+            st.lastReply = capped;
+            st.lastReplyOrigLen = text.length;
           }
         } else if (itemType === "fileChange") {
           const status = asString(item.status);
@@ -337,8 +523,13 @@ export class ThreadStateManager {
         } else if (itemType === "exitedReviewMode") {
           const review = asString(item.review);
           if (review) {
-            st.reviewOutput = review;
-            if (!st.lastReply) st.lastReply = review;
+            const capped = review.slice(0, MAX_ITEM_TEXT_CHARS);
+            st.reviewOutput = capped;
+            st.reviewOutputOrigLen = review.length;
+            if (!st.lastReply) {
+              st.lastReply = capped;
+              st.lastReplyOrigLen = review.length;
+            }
           }
         }
         break;
@@ -353,13 +544,54 @@ export class ThreadStateManager {
       case "thread/tokenUsage/updated": {
         const usage = params.tokenUsage as Record<string, unknown> | undefined;
         const total = (usage?.total ?? usage?.last) as Record<string, unknown> | undefined;
+        const last = usage?.last as Record<string, unknown> | undefined;
         if (total && typeof total === "object") {
-          const contextTokens = (usage?.last as Record<string, unknown> | undefined)?.totalTokens;
-          st.tokenUsage = {
+          const rawTotal: RawUsageSnapshot = {
             input: Number(total.inputTokens ?? 0),
             cached: Number(total.cachedInputTokens ?? 0),
             output: Number(total.outputTokens ?? 0),
+            reasoning: Number(total.reasoningOutputTokens ?? 0),
             total: Number(total.totalTokens ?? 0),
+          };
+          const rawLast: RawUsageSnapshot | null =
+            last && typeof last === "object"
+              ? {
+                  input: Number(last.inputTokens ?? 0),
+                  cached: Number(last.cachedInputTokens ?? 0),
+                  output: Number(last.outputTokens ?? 0),
+                  reasoning: Number(last.reasoningOutputTokens ?? 0),
+                  total: Number(last.totalTokens ?? 0),
+                }
+              : null;
+          st.rawTotalUsage = rawTotal;
+          st.rawLastUsage = rawLast;
+          const hasCompleteLast = Boolean(
+            last &&
+              typeof last === "object" &&
+              typeof last.inputTokens === "number" &&
+              typeof last.outputTokens === "number"
+          );
+          if (st.turnBaseUsage === null) {
+            // 新线程首步 total === last 自动得 0 基线；恢复旧线程首步按完整 last 反推本轮前累计基线，多步工具调用不漏算
+            st.turnBaseUsage =
+              hasCompleteLast && rawLast
+                ? {
+                    input: Math.max(0, rawTotal.input - rawLast.input),
+                    cached: Math.max(0, rawTotal.cached - rawLast.cached),
+                    output: Math.max(0, rawTotal.output - rawLast.output),
+                    reasoning: Math.max(0, rawTotal.reasoning - rawLast.reasoning),
+                    total: Math.max(0, rawTotal.total - rawLast.total),
+                  }
+                : { input: 0, cached: 0, output: 0, reasoning: 0, total: 0 };
+          }
+          st.turnHasUsageUpdate = true;
+
+          const contextTokens = rawLast?.total;
+          st.tokenUsage = {
+            input: rawTotal.input,
+            cached: rawTotal.cached,
+            output: rawTotal.output,
+            total: rawTotal.total,
             ...(typeof contextTokens === "number" && Number.isFinite(contextTokens) ? { contextTokens } : {}),
             contextWindow: typeof usage?.modelContextWindow === "number" ? usage.modelContextWindow : null,
           };
@@ -380,6 +612,7 @@ export class ThreadStateManager {
           st.lastTurnId = turnId;
         }
         st.activeTurnId = null;
+        this.clearPendingRequests(st);
         if (status !== "failed") st.lastError = null;
         if (status === "interrupted") {
           st.status = "interrupted";
@@ -390,17 +623,24 @@ export class ThreadStateManager {
         } else {
           st.status = "completed";
         }
-        // 从最终 turn.items 兜底提取 agentMessage（防止漏收 delta）
+        // 从最终 turn.items 兜底提取 agentMessage（防止漏收 delta，并严格限制内存保留长度）
         if (!st.lastReply && Array.isArray(turn?.items)) {
           for (const it of turn.items as Array<Record<string, unknown>>) {
             if (it?.type === "agentMessage" && typeof it.text === "string" && it.text.trim()) {
-              st.lastReply = it.text;
+              st.lastReply = it.text.slice(0, MAX_ITEM_TEXT_CHARS);
+              st.lastReplyOrigLen = it.text.length;
             } else if (it?.type === "exitedReviewMode" && typeof it.review === "string" && it.review.trim()) {
-              st.reviewOutput = it.review;
-              st.lastReply = it.review;
+              const capped = it.review.slice(0, MAX_ITEM_TEXT_CHARS);
+              st.reviewOutput = capped;
+              st.reviewOutputOrigLen = it.review.length;
+              st.lastReply = capped;
+              st.lastReplyOrigLen = it.review.length;
             }
           }
         }
+        st.agentTextByItem.clear();
+        st.fileChangePathsByItem.clear();
+        this.emitTurnMetric(st, turnId || st.lastTurnId || "");
         this.notifyWaiters(threadId);
         break;
       }
@@ -410,11 +650,12 @@ export class ThreadStateManager {
         const err = params.error as Record<string, unknown> | undefined;
         const msg = asString(err?.message) ?? asString(params.message);
         if (msg) st.lastError = msg;
-        if (st.status === "inProgress") {
-          st.status = "failed";
-          st.activeTurnId = null;
-          this.notifyWaiters(threadId);
-        }
+        this.clearPendingRequests(st);
+        st.activeToolIds.clear();
+        st.pauseStartedAt = null;
+        st.status = "failed";
+        st.activeTurnId = null;
+        this.notifyWaiters(threadId);
         break;
       }
     }
@@ -500,6 +741,7 @@ export class ThreadStateManager {
     st.pendingRequests.set(requestId, req);
     this.requestIndex.set(requestId, threadId);
     st.status = "waiting_approval";
+    this.syncPauseInterval(st);
     st.updatedAt = Date.now();
     this.notifyWaiters();
   }
@@ -603,9 +845,117 @@ export class ThreadStateManager {
       if (st.status === "waiting_approval" && st.pendingRequests.size === 0) {
         st.status = st.activeTurnId ? "inProgress" : "idle";
       }
+      this.syncPauseInterval(st);
       st.updatedAt = Date.now();
     }
     return target;
+  }
+
+  private computeTurnTokenDelta(st: ThreadRuntime): {
+    inputTokens: number;
+    cachedTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  } {
+    let inputTokens = 0;
+    let cachedTokens = 0;
+    let outputRaw = 0;
+    let reasoningRaw = 0;
+    let totalTokens = 0;
+
+    if (st.turnHasUsageUpdate) {
+      if (st.turnBaseUsage && st.rawTotalUsage && st.rawTotalUsage.total >= st.turnBaseUsage.total) {
+        inputTokens = Math.max(0, st.rawTotalUsage.input - st.turnBaseUsage.input);
+        cachedTokens = Math.max(0, st.rawTotalUsage.cached - st.turnBaseUsage.cached);
+        outputRaw = Math.max(0, st.rawTotalUsage.output - st.turnBaseUsage.output);
+        reasoningRaw = Math.max(0, st.rawTotalUsage.reasoning - st.turnBaseUsage.reasoning);
+        totalTokens = Math.max(0, st.rawTotalUsage.total - st.turnBaseUsage.total);
+      } else if (st.rawLastUsage) {
+        inputTokens = Math.max(0, st.rawLastUsage.input);
+        cachedTokens = Math.max(0, st.rawLastUsage.cached);
+        outputRaw = Math.max(0, st.rawLastUsage.output);
+        reasoningRaw = Math.max(0, st.rawLastUsage.reasoning);
+        totalTokens = Math.max(0, st.rawLastUsage.total);
+      } else if (st.rawTotalUsage) {
+        inputTokens = Math.max(0, st.rawTotalUsage.input);
+        cachedTokens = Math.max(0, st.rawTotalUsage.cached);
+        outputRaw = Math.max(0, st.rawTotalUsage.output);
+        reasoningRaw = Math.max(0, st.rawTotalUsage.reasoning);
+        totalTokens = Math.max(0, st.rawTotalUsage.total);
+      }
+    }
+
+    // 避免把已含在 outputTokens 内的 reasoningOutputTokens 重复相加导致速度虚高
+    const outputTokens =
+      inputTokens + outputRaw === totalTokens
+        ? outputRaw
+        : Math.max(outputRaw, Math.min(outputRaw + reasoningRaw, Math.max(0, totalTokens - inputTokens)));
+
+    return { inputTokens, cachedTokens, outputTokens, totalTokens };
+  }
+
+  private emitTurnMetric(st: ThreadRuntime, turnId: string): void {
+    const now = Date.now();
+    if (st.pauseStartedAt !== null) {
+      st.turnPausedMs += Math.max(0, now - st.pauseStartedAt);
+      st.pauseStartedAt = null;
+    }
+    st.activeToolIds.clear();
+    if (st.turnStartedAt === null && !st.turnHasUsageUpdate) return;
+
+    const durationMs = st.turnStartedAt !== null ? Math.max(0, now - st.turnStartedAt) : 0;
+    const ttftMs =
+      st.turnStartedAt !== null && st.turnFirstDeltaAt !== null
+        ? Math.max(0, st.turnFirstDeltaAt - st.turnStartedAt)
+        : null;
+    const genMs = durationMs > 0 ? Math.max(200, durationMs - st.turnPausedMs) : 0;
+
+    const { inputTokens, cachedTokens, outputTokens, totalTokens } = this.computeTurnTokenDelta(st);
+
+    if (totalTokens === 0 && !st.lastReply && st.status === "completed") {
+      return;
+    }
+
+    if (totalTokens > 0) {
+      this.sessionTokens.input += inputTokens;
+      this.sessionTokens.cached += cachedTokens;
+      this.sessionTokens.output += outputTokens;
+      this.sessionTokens.total += totalTokens;
+    }
+
+    if (this.onTurnCompleted) {
+      const cacheRate =
+        inputTokens > 0 ? Math.round(Math.max(0, Math.min(100, (cachedTokens / inputTokens) * 100)) * 10) / 10 : null;
+      const tokPerSec =
+        outputTokens > 0 && genMs > 0 ? Math.round((outputTokens / (genMs / 1000)) * 10) / 10 : null;
+
+      this.onTurnCompleted({
+        ts: now,
+        threadId: st.threadId,
+        turnId,
+        cwd: st.cwd,
+        project: extractProjectName(st.cwd),
+        model: st.model || "unknown",
+        ...(st.effort ? { effort: st.effort } : {}),
+        ...(st.serviceTier ? { serviceTier: st.serviceTier } : {}),
+        status: st.status,
+        durationMs,
+        ttftMs,
+        genMs,
+        inputTokens,
+        cachedTokens,
+        outputTokens,
+        totalTokens,
+        cacheRate,
+        tokPerSec,
+      });
+    }
+
+    st.turnStartedAt = null;
+    st.turnFirstDeltaAt = null;
+    st.turnBaseUsage = st.rawTotalUsage ? { ...st.rawTotalUsage } : null;
+    st.turnHasUsageUpdate = false;
+    st.turnPausedMs = 0;
   }
 
   private isSettled(threadId: string): boolean {
@@ -656,16 +1006,17 @@ export class ThreadStateManager {
   }
 
   getSessionTokenTotals(): { input: number; cached: number; output: number; total: number } {
-    let input = 0;
-    let cached = 0;
-    let output = 0;
-    let total = 0;
+    let input = this.sessionTokens.input;
+    let cached = this.sessionTokens.cached;
+    let output = this.sessionTokens.output;
+    let total = this.sessionTokens.total;
     for (const st of this.threads.values()) {
-      if (st.tokenUsage) {
-        input += st.tokenUsage.input;
-        cached += st.tokenUsage.cached;
-        output += st.tokenUsage.output;
-        total += st.tokenUsage.total;
+      if (st.turnHasUsageUpdate) {
+        const d = this.computeTurnTokenDelta(st);
+        input += d.inputTokens;
+        cached += d.cachedTokens;
+        output += d.outputTokens;
+        total += d.totalTokens;
       }
     }
     return { input, cached, output, total };
@@ -679,8 +1030,11 @@ export class ThreadStateManager {
     if (!st) {
       return { threadId, status: "unknown" };
     }
-    const replyRaw = st.reviewOutput || st.lastReply;
-    const { text: reply, truncated } = truncateText(replyRaw, maxReplyChars);
+    const useReview = Boolean(st.reviewOutput);
+    const replyRaw = useReview ? st.reviewOutput! : st.lastReply;
+    const replyOrigLen = useReview ? st.reviewOutputOrigLen : st.lastReplyOrigLen;
+    const { text: reply, truncated } =
+      maxReplyChars > 0 ? truncateText(replyRaw, maxReplyChars, replyOrigLen) : { text: "", truncated: false };
     const pending = [...st.pendingRequests.values()].map((r) => ({
       requestId: r.requestId,
       kind: r.kind,

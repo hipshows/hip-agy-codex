@@ -2,6 +2,26 @@
 
 All notable changes to **hip-agy-codex** will be documented in this file.
 
+## [0.1.3] - 2027-01-01
+
+### Added
+- Dual-surface panel architecture: full-screen main window (`系统设置` + `数据统计 / 用量统计`) and dedicated chat side pane (`实时监控` + `快捷设置`) with instant snapshot fast-open (`getPanelStateFast`) and background hydration.
+- Persistent local usage ledger (`usage-ledger.jsonl`) tracking per-turn incremental tokens, TTFT, cache rate, and tool/approval-adjusted generation speed (`tok/s`).
+- `control(action="close")` (`thread/unsubscribe`) and right-click thread management (release lock / archive / delete with 2-click confirm) to hand idle sessions cleanly back to Codex Desktop.
+
+### Fixed & Optimized
+- Guard `process.stdout` `EPIPE` / `ERR_STREAM_DESTROYED` with idempotent `shutdown()` to avoid orphan `codex app-server` trees on MCP reload.
+- Protect `applyUpdate` with in-flight concurrency deduplication (distinguishing auto vs manual), unique temp files, and active-work re-checks before reload; harden `ConfigStore.save()` against truncating live config on write errors.
+- Clear `pendingRequests` on terminal turn/close/error/delete (`thread/deleted`), wait on `waiting_approval` during `control(interrupt)`, and keep `compact` protected under active-work & per-thread locks.
+- Fix multi-step first-turn token accounting, cross-Desktop resume baselines (`markUnloaded`/`clearTurnSummary`/`onDisconnect`), and union-interval tool/approval pause timing.
+- Replace hot-path `spawnSync` and busy-wait retries with async CLI discovery (`execFile`) and `Atomics.wait`; optimize `stdout` framing (chunked scan), parallelize `getQuota` RPCs, cap in-memory reply retention at 12k chars (preserving exact original length), minify `dist/server.mjs` and strip unused `zod` locales + minify CSS in `dist/settings-app.html`.
+
+## [0.1.2] - 2027-01-01
+
+### Added
+- Configurable reply verbosity (`low` / `medium` / `high`, default `medium`) forwarded as `config.model_verbosity` across `chat` and `review`.
+- 4-panel preview screenshots in `README.md` and synchronized version bumping via `scripts/bump-version.mjs`.
+
 ## [0.1.1] - 2027-01-01
 
 ### Fixed

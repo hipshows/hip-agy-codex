@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
-export const DEFAULT_PLUGIN_VERSION = "0.1.2";
+export const DEFAULT_PLUGIN_VERSION = "0.1.3";
 export const DEFAULT_GITHUB_REPO = "hipshows/hip-agy-codex";
 export const BUNDLE_ASSET_NAME = "hip-agy-codex.bundle.json.gz";
 export const MANIFEST_ASSET_NAME = "release-manifest.json";
@@ -491,7 +491,7 @@ export function validateAndDecodeBundle(gzipBuffer: Buffer): {
 
 function writeFileAtomicWithRetry(destPath: string, content: Buffer): void {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.${process.pid}.upd`;
+  const tmpPath = `${destPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.upd`;
   fs.writeFileSync(tmpPath, content);
 
   let lastErr: unknown;
@@ -538,7 +538,41 @@ export async function triggerAntigravityMcpRefresh(): Promise<boolean> {
   }
 }
 
+let inFlightUpdate: { promise: Promise<UpdateApplyResult>; isAuto: boolean } | null = null;
+
 export async function applyUpdate(opts?: {
+  pluginRoot?: string;
+  repo?: string;
+  dataDir?: string;
+  bundleBuffer?: Buffer;
+  force?: boolean;
+  isAuto?: boolean;
+  scheduleReload?: boolean;
+  canApplyNow?: () => boolean;
+}): Promise<UpdateApplyResult> {
+  while (inFlightUpdate) {
+    const cur = inFlightUpdate;
+    if (opts?.isAuto || !cur.isAuto) {
+      return cur.promise;
+    }
+    // 手动/强制更新遇到进行中的静默自动更新：等待其结束，若已成功应用直接复用，否则重新检查循环避免双手动重入
+    const prevRes = await cur.promise;
+    if (prevRes.ok && !prevRes.skipped) {
+      return prevRes;
+    }
+  }
+  const entry: { promise: Promise<UpdateApplyResult>; isAuto: boolean } = {
+    isAuto: Boolean(opts?.isAuto),
+    promise: Promise.resolve({} as UpdateApplyResult),
+  };
+  entry.promise = applyUpdateImpl(opts).finally(() => {
+    if (inFlightUpdate === entry) inFlightUpdate = null;
+  });
+  inFlightUpdate = entry;
+  return entry.promise;
+}
+
+async function applyUpdateImpl(opts?: {
   pluginRoot?: string;
   repo?: string;
   dataDir?: string;
@@ -780,6 +814,7 @@ export async function applyUpdate(opts?: {
     const reloadScheduled = opts?.scheduleReload !== false;
     if (reloadScheduled) {
       const timer = setTimeout(() => {
+        if (opts?.canApplyNow && !opts.canApplyNow()) return;
         void triggerAntigravityMcpRefresh();
       }, 450);
       timer.unref();

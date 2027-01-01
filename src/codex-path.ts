@@ -1,7 +1,36 @@
-import { spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+function execFileAsync(
+  command: string,
+  args: string[],
+  opts: { env: NodeJS.ProcessEnv; timeout: number; shell?: boolean }
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      args,
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        env: opts.env,
+        timeout: opts.timeout,
+        shell: opts.shell,
+        maxBuffer: 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ status: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+          return;
+        }
+        const code = typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : 1;
+        resolve({ status: code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      }
+    );
+  });
+}
 
 export interface CodexInvocation {
   command: string;
@@ -119,7 +148,7 @@ export function resolveCodexInvocation(args: string[], explicitBin?: string): Co
   }
 
   if (process.platform === "win32") {
-    const probe = spawnSync("where", ["codex"], { encoding: "utf8", windowsHide: true, env });
+    const probe = spawnSync("where", ["codex"], { encoding: "utf8", windowsHide: true, env, timeout: 3000 });
     if (probe.status === 0 && probe.stdout) {
       const matches = probe.stdout
         .split(/\r?\n/)
@@ -145,7 +174,7 @@ export function resolveCodexInvocation(args: string[], explicitBin?: string): Co
   }
 
   // macOS / Linux
-  const probe = spawnSync("which", ["codex"], { encoding: "utf8", env });
+  const probe = spawnSync("which", ["codex"], { encoding: "utf8", env, timeout: 3000 });
   if (probe.status === 0 && probe.stdout.trim()) {
     const found = probe.stdout.trim().split(/\r?\n/)[0].trim();
     if (found) return wrapBinary(found, args, env, "PATH");
@@ -160,6 +189,111 @@ export function resolveCodexInvocation(args: string[], explicitBin?: string): Co
   }
 
   return { command: "codex", args, shell: false, env, resolvedFrom: "fallback" };
+}
+
+const inFlightProbe = new Map<string, Promise<CodexInvocation>>();
+
+async function resolveCodexBaseAsync(explicitBin?: string): Promise<CodexInvocation> {
+  const key = (explicitBin || process.env.CODEX_BIN || "").trim();
+  const existing = inFlightProbe.get(key);
+  if (existing) return existing;
+
+  const task = (async (): Promise<CodexInvocation> => {
+    const env = buildAugmentedEnv();
+    if (key && fs.existsSync(key)) {
+      return wrapBinary(key, [], env, "override");
+    }
+
+    if (process.platform === "win32") {
+      const probe = await execFileAsync("where", ["codex"], { env, timeout: 3000 });
+      if (probe.status === 0 && probe.stdout) {
+        const matches = probe.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+        const exeMatch = matches.find((m) => m.toLowerCase().endsWith(".exe"));
+        if (exeMatch) return wrapBinary(exeMatch, [], env, "PATH(.exe)");
+        const cmdMatch = matches.find((m) => /\.(cmd|bat)$/i.test(m));
+        if (cmdMatch) return wrapBinary(cmdMatch, [], env, "PATH(.cmd)");
+      }
+
+      const winCandidates: string[] = [];
+      if (process.env.APPDATA) {
+        winCandidates.push(path.join(process.env.APPDATA, "npm", "node_modules", "@openai", "codex", "bin", "codex.js"));
+      }
+      winCandidates.push(path.join(os.homedir(), ".local", "bin", "codex.exe"));
+      for (const candidate of winCandidates) {
+        if (fs.existsSync(candidate)) {
+          return wrapBinary(candidate, [], env, "win-fallback");
+        }
+      }
+      return { command: "codex", args: [], shell: true, env, resolvedFrom: "fallback" };
+    }
+
+    const probe = await execFileAsync("which", ["codex"], { env, timeout: 3000 });
+    if (probe.status === 0 && probe.stdout.trim()) {
+      const found = probe.stdout.trim().split(/\r?\n/)[0].trim();
+      if (found) return wrapBinary(found, [], env, "PATH");
+    }
+
+    const unixDirs = (env.PATH || "").split(path.delimiter).filter(Boolean);
+    for (const dir of unixDirs) {
+      const candidate = path.join(dir, "codex");
+      if (fs.existsSync(candidate)) {
+        return wrapBinary(candidate, [], env, "unix-scan");
+      }
+    }
+
+    return { command: "codex", args: [], shell: false, env, resolvedFrom: "fallback" };
+  })().finally(() => {
+    if (inFlightProbe.get(key) === task) inFlightProbe.delete(key);
+  });
+
+  inFlightProbe.set(key, task);
+  return task;
+}
+
+/**
+ * 异步版本路径探测（合并冷启动并发探测，避免热路径 spawnSync 阻塞 MCP 事件循环）。
+ */
+export async function resolveCodexInvocationAsync(args: string[], explicitBin?: string): Promise<CodexInvocation> {
+  const base = await resolveCodexBaseAsync(explicitBin);
+  return {
+    command: base.command,
+    args: [...base.args, ...args],
+    shell: base.shell,
+    env: base.env,
+    resolvedFrom: base.resolvedFrom,
+  };
+}
+
+export async function detectCodexVersionAsync(explicitBin?: string): Promise<{
+  available: boolean;
+  version: string | null;
+  binary: string;
+  resolvedPath: string;
+}> {
+  const inv = await resolveCodexInvocationAsync(["--version"], explicitBin);
+  const resolvedPath =
+    inv.command === process.execPath && inv.args.length > 0 && inv.args[0] !== "--version"
+      ? inv.args[0]
+      : inv.command;
+  const res = await execFileAsync(inv.command, inv.args, {
+    env: inv.env,
+    timeout: 8000,
+    shell: inv.shell,
+  });
+  const text = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim();
+  const match = text.match(/codex-cli\s+[\w.-]+/i);
+  if (res.status === 0) {
+    return {
+      available: true,
+      version: match ? match[0] : text.split(/\r?\n/).pop() || "unknown",
+      binary: inv.resolvedFrom,
+      resolvedPath,
+    };
+  }
+  return { available: false, version: null, binary: inv.resolvedFrom, resolvedPath };
 }
 
 export function detectCodexVersion(explicitBin?: string): {

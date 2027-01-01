@@ -155,9 +155,20 @@ function normalizeConfig(raw: (Partial<CodexControlConfig> & { autoStopMinRemain
   };
 }
 
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepMs(ms: number): void {
+  try {
+    Atomics.wait(SLEEP_BUF, 0, 0, ms);
+  } catch {
+    /* 降级忽略 */
+  }
+}
+
 export class ConfigStore {
   readonly dataDir: string;
   readonly configPath: string;
+  private cached: { statKey: string; config: CodexControlConfig } | null = null;
 
   constructor(dataDir?: string) {
     this.dataDir = dataDir ? path.resolve(dataDir) : resolveDataDir();
@@ -165,16 +176,21 @@ export class ConfigStore {
   }
 
   /**
-   * 实时热读取配置（每次调用读取约 1KB JSON，零重启即时生效）。
+   * 实时热读取配置（按文件 mtime:size 校验外部变更，单次刷新免去重复解析，零重启即时生效）。
    */
   load(): CodexControlConfig {
     try {
-      if (!fs.existsSync(this.configPath)) {
-        return defaultConfig();
+      const st = fs.statSync(this.configPath);
+      const statKey = `${st.mtimeMs}:${st.size}`;
+      if (this.cached && this.cached.statKey === statKey) {
+        return { ...this.cached.config };
       }
       const raw = JSON.parse(fs.readFileSync(this.configPath, "utf8")) as Partial<CodexControlConfig>;
-      return normalizeConfig(raw);
+      const normalized = normalizeConfig(raw);
+      this.cached = { statKey, config: normalized };
+      return { ...normalized };
     } catch {
+      this.cached = null;
       return defaultConfig();
     }
   }
@@ -188,20 +204,36 @@ export class ConfigStore {
     });
     fs.mkdirSync(this.dataDir, { recursive: true });
     const payload = JSON.stringify(merged, null, 2) + "\n";
-    const tmpPath = `${this.configPath}.${process.pid}.tmp`;
+    const tmpPath = `${this.configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
       fs.writeFileSync(tmpPath, payload, "utf8");
-      fs.renameSync(tmpPath, this.configPath);
-    } catch {
-      // Windows 偶发 rename 占用时直接覆盖写
+      let lastRenameErr: unknown;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          fs.renameSync(tmpPath, this.configPath);
+          // 清空缓存让下次 load 重新 stat+读盘，避免多窗口同刻落盘时把别窗 statKey 绑定到本窗 merged
+          this.cached = null;
+          return { ...merged };
+        } catch (err) {
+          lastRenameErr = err;
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < 4) {
+            sleepMs(20 * (attempt + 1));
+            continue;
+          }
+          break;
+        }
+      }
+      throw lastRenameErr;
+    } catch (err) {
+      // 严禁直接覆写正式配置文件，防止磁盘满等异常截断已有配置
       try {
         fs.unlinkSync(tmpPath);
       } catch {
         /* 忽略 */
       }
-      fs.writeFileSync(this.configPath, payload, "utf8");
+      throw err;
     }
-    return merged;
   }
 
   resetGuardrails(): CodexControlConfig {

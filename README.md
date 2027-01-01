@@ -16,18 +16,55 @@
 
 ---
 
-通过单长驻 `codex app-server --stdio` 进程让 Antigravity 直接调用本机 Codex / GPT 模型：复用你本机的 `codex login` 与 `~/.codex/config.toml`，无需额外填 API Key，附带热加载可视化设置面板，常驻上下文仅约 60 Tokens/轮。
+通过单长驻 `codex app-server --stdio` 进程让 Antigravity 直接调用本机 Codex / GPT 模型：复用你本机的 `codex login` 与 `~/.codex/config.toml`，无需额外填 API Key，附带双表面热加载可视化面板（左侧系统主界面 + 聊天框右侧实时监控栏），常驻上下文仅约 60 Tokens/轮。
+
+<!-- screenshots-start -->
+## 界面预览
+
+### 主界面：系统设置与用量统计
+
+从 Antigravity 左侧插件栏打开，集中管理额度、模型参数、审批与低额度保护、Codex 提示词及全局用量统计（自动跟随深浅主题）：
 
 <table>
   <tr>
-    <td><img src="assets/preview-dark.png" alt="常规面板（深色）" /></td>
-    <td><img src="assets/preview-light.png" alt="权限与保护（浅色）" /></td>
+    <td align="center" width="50%">
+      <img src="assets/preview-dark.png" alt="常规设置（深色）" /><br />
+      <sub><b>常规</b>：5h / 周额度、模型与回复长度、环境检测与一键更新</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/preview-usage.png" alt="用量统计（深色）" /><br />
+      <sub><b>用量统计</b>：全局指标、按模型汇总、最近会话右键释放/归档/删除</sub>
+    </td>
   </tr>
   <tr>
-    <td><img src="assets/preview-prompt.png" alt="提示词与会话控制（浅色）" /></td>
-    <td><img src="assets/preview-system.png" alt="环境检测与更新（深色）" /></td>
+    <td align="center" width="50%">
+      <img src="assets/preview-light.png" alt="权限与保护（浅色）" /><br />
+      <sub><b>权限与保护</b>：自动/手动审批、沙盒权限与 5%/10%/20% 低额度提醒</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/preview-prompt.png" alt="提示词与会话控制（浅色）" /><br />
+      <sub><b>提示词</b>：防过度防御/防过拟合追加规则（保存后下轮热生效）</sub>
+    </td>
   </tr>
 </table>
+
+### 聊天右侧栏：实时监控与快捷设置
+
+在聊天侧栏打开，专注查看当前 Codex 对话占用状态、逐轮调用明细（首字 / 缓存 / 速度 / 消耗）与高频参数热切换：
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/preview-pane-monitor.png" width="380" alt="右侧栏实时监控（深色）" /><br />
+      <sub><b>实时监控</b>：精简额度条、对话占用状态与逐轮调用详情</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/preview-pane-quick.png" width="380" alt="右侧栏快捷设置（浅色）" /><br />
+      <sub><b>快捷设置</b>：默认模型、思考深度、回复长度、响应速度点选热生效</sub>
+    </td>
+  </tr>
+</table>
+<!-- screenshots-end -->
 
 ## 前置环境
 
@@ -81,24 +118,25 @@ irm https://raw.githubusercontent.com/hipshows/hip-agy-codex/main/scripts/instal
 | `info` | 查可用模型 `models`、5h/周额度 `quota`、`account`、历史会话 `threads`、读对话 `read`、热配置 `config`。 |
 | `chat` | 新建会话、按 `threadId` 续聊（保留原 `cwd`）、或按 `forkFrom` 分叉会话。 |
 | `review` | 原生只读代码评审（`uncommitted` / `baseBranch` / `commit` / `custom`，支持指定 `model` 与 `effort`）。 |
-| `control` | 会话控制（`status` / `wait` / `steer` / `interrupt` / `compact` / `revert` / `archive`）及热改配置（`config_set` / `reset_guardrails`）。 |
+| `control` | 会话控制（`status` / `wait` / `steer` / `interrupt` / `compact` / `revert` / `close` / `archive`）及热改配置（`config_set` / `reset_guardrails`）。 |
 | `respond` | 响应待审批请求（须显式传 `decision`）或回复反问。 |
-| `settings` | 打开 **hip-agy-codex** 可视化设置面板。 |
+| `settings` | 打开 **hip-agy-codex** 可视化设置与监控面板。 |
 
 ## 设置面板与默认行为
 
-在 Antigravity 侧边栏打开 **hip-agy-codex**（4 个分类，自动适配深浅色）：
+提供**左侧系统主面板**（4 个分类）与**聊天框右侧监控栏**（2 个 Tab），均自动适配深浅色：
 
-- **常规**：5h / 周额度条与重置倒计时、账号邮箱默认隐藏（眼睛切换）、默认跟随本机 `config.toml` 的模型/思考深度，以及回复长度与响应速度。
+- **常规**：5h / 周额度条与重置倒计时、默认跟随本机 `config.toml` 的模型/思考深度/回复长度/响应速度，以及 4 项环境检测、SHA-256 校验一键更新与可选静默自动更新（默认关闭）。
 - **权限与保护**：自动审批 / 手动审批、沙盒模式、低额度提醒（快捷档 `5% / 10% / 20%`，默认关闭，绝不半路硬断任务）。
 - **提示词**：可编辑的 Codex 追加提示词（默认关闭以保持原版行为，内置 5 条防过度防御/防过拟合规则可一键开启，保存后同线程下一轮通过 `thread/inject_items` 热生效）与长任务回报间隔。
-- **环境与更新**：4 项本机环境检测、版本检查、SHA-256 校验一键更新与可选静默自动更新（默认关闭）。
+- **用量统计**：累计调用轮次、消耗、平均首字/缓存/均速，按模型拆分统计，并支持右键释放会话锁、归档或删除会话。
+- **聊天侧栏（实时监控 / 快捷设置）**：顶部细额度条，上半部展示 Codex 对话与占用状态，下半部展示逐轮调用详情（时间、模型、首字、缓存、速度、消耗），快捷设置支持点选即时热生效。
 
-个人配置保存在 `${PLUGIN_DATA}/config.json`，插件升级不会覆盖你的配置。
+个人配置与本地调用账本保存在 `${PLUGIN_DATA}/`（`config.json` 与 `usage-ledger.jsonl`），插件升级不会覆盖你的配置。
 
 ## 更新
 
-- 在面板 **环境与更新 → 版本与更新** 点 **检查更新**（直连 `release-manifest.json`，6 小时缓存，不触发 GitHub API 限流）。
+- 在主面板 **常规 → 版本与更新** 点 **检查更新**（直连 `release-manifest.json`，6 小时缓存，不触发 GitHub API 限流）。
 - 或在终端执行 `npm run update` / 重跑上方一行安装命令。
 
 ## 开发与打包
@@ -112,4 +150,4 @@ npm run pack-release  # 生成发布包、ZIP、release-manifest.json 与 SHA256
 
 ## 开源协议
 
-[MIT](LICENSE)
+[MIT](https://github.com/hipshows/hip-agy-codex/blob/main/LICENSE)

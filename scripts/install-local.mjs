@@ -12,6 +12,7 @@ const targetDir = path.join(os.homedir(), ".gemini", "config", "plugins", "hip-a
  */
 export function buildPluginReadme(rawMd) {
   const cleaned = rawMd
+    .replace(/<!--\s*screenshots-start\s*-->[\s\S]*?<!--\s*screenshots-end\s*-->/gi, "")
     .replace(/<p\s+align="center">[\s\S]*?<\/p>/gi, "")
     .replace(/<h1\s+align="center">[\s\S]*?<\/h1>/gi, "")
     .replace(/<table>[\s\S]*?<\/table>/gi, "")
