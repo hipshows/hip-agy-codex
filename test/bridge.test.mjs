@@ -1097,4 +1097,190 @@ test("bridge service regression checks", async (t) => {
     const idleEntry = stList.threads.find((x) => x.threadId === "t-idle");
     assert.equal(idleEntry.reply, undefined);
   });
+
+  await t.test("same-name projects isolate threads and usage by cwd in live and fast monitors", async (t) => {
+    const svc = new CodexBridgeService(new ConfigStore(path.join(tmpDir, "ledger-collision")));
+    const win = process.platform === "win32";
+    const a = win ? "D:\\A\\demo" : "/A/demo";
+    const b = win ? "E:\\B\\demo" : "/B/demo";
+    const variant = win ? "d:\\a\\DEMO" : a;
+    svc.setHostRoots([a]);
+    svc.client.isRunning = () => true;
+    const rows = [{ id: "a", cwd: variant }, { id: "b", cwd: b }];
+    svc.rpc = async (method) => ({ data: method === "thread/list" ? rows : [] });
+    for (const { id, cwd } of rows) {
+      svc.ledger.record({
+        ts: Date.now(), threadId: id, turnId: id, cwd, project: path.basename(cwd),
+        model: "test", status: "completed", durationMs: 100, ttftMs: 20, genMs: 80,
+        inputTokens: 10, cachedTokens: 0, outputTokens: 2, totalTokens: 12, cacheRate: 0, tokPerSec: 25,
+      });
+    }
+    assert.equal(svc.ledger.summarize({ project: "demo" }).totals.turns, 2);
+    assert.deepEqual(svc.ledger.summarize({ cwd: a }).recent.map((r) => r.threadId), ["a"]);
+    const summarize = t.mock.method(svc.ledger, "summarize");
+    const all = await svc.getMonitorState({ project: "__all__" });
+    assert.equal(summarize.mock.callCount(), 1);
+    const options = all.projectOptions.filter((p) => p.label.startsWith("demo ("));
+    assert.equal(options.length, 2);
+    assert.notEqual(options[0].label, options[1].label);
+    assert.notEqual(options[0].key, options[1].key);
+    for (const mon of [svc.getMonitorStateFast({ cwd: a }), await svc.getMonitorState({ currentOnly: true })]) {
+      assert.deepEqual(mon.threads.map((r) => r.threadId), ["a"]);
+      assert.deepEqual(mon.usage.recent.map((r) => r.threadId), ["a"]);
+      assert.equal(mon.usage.totals.totalTokens, 12);
+    }
+    const other = await svc.getMonitorState({ cwd: b, project: "demo" });
+    assert.deepEqual(other.threads.map((r) => r.threadId), ["b"]);
+    assert.deepEqual(other.usage.recent.map((r) => r.threadId), ["b"]);
+  });
+
+  await t.test("remote projects appear immediately and an empty scope evicts only its own threads", async () => {
+    const svc = new CodexBridgeService(new ConfigStore(path.join(tmpDir, "ledger-remote")));
+    const a = path.join(tmpDir, "remote-a");
+    const b = path.join(tmpDir, "remote-b");
+    svc.client.isRunning = () => true;
+    let rows = [{ id: "a", cwd: a }, { id: "b", cwd: b }];
+    svc.rpc = async (method) => ({ data: method === "thread/list" ? rows : [] });
+    const all = await svc.getMonitorState({ project: "__all__" });
+    assert.ok(all.projects.includes("remote-a") && all.projects.includes("remote-b"));
+    assert.ok(all.projectOptions.some((p) => p.label === "remote-b" && p.cwd === b));
+    rows = [];
+    await svc.getMonitorState({ cwd: a });
+    const fast = svc.getMonitorStateFast();
+    assert.deepEqual(fast.threads.map((r) => r.threadId), ["b"]);
+    assert.ok(!fast.projects.includes("remote-a"));
+  });
+
+  await t.test("lightweight panel keeps usage history only for the same account", async () => {
+    const svc = bridge();
+    svc.cachedPanelData = {
+      account: { loggedIn: true, email: "a@example.test", quota: { todayTokens: 12, lifetimeTokens: 123 } },
+    };
+    let nextAccount = { loggedIn: true, email: "a@example.test", quota: { windows: [] } };
+    svc.getAccount = async () => nextAccount;
+    svc.getModels = async () => [];
+    svc.getCodexLiveConfig = async () => null;
+    await svc.getPanelState({ lightweight: true });
+    assert.deepEqual(svc.getPanelStateFast().account.quota, { windows: [], todayTokens: 12, lifetimeTokens: 123 });
+    nextAccount = { loggedIn: true, accountType: "apiKey", quota: { windows: [] } };
+    await svc.getPanelState({ lightweight: true });
+    assert.deepEqual(svc.getPanelStateFast().account.quota, { windows: [] });
+    svc.cachedPanelData = {
+      account: { loggedIn: true, email: "a@example.test", quota: { todayTokens: 12, lifetimeTokens: 123 } },
+    };
+    nextAccount = { loggedIn: true, email: "b@example.test", quota: { windows: [] } };
+    await svc.getPanelState({ lightweight: true });
+    assert.deepEqual(svc.getPanelStateFast().account.quota, { windows: [] });
+  });
+
+  await t.test("connection failure skips all panel RPCs while keeping version diagnostics", async (t) => {
+    const svc = bridge();
+    const rpc = t.mock.method(svc, "rpc", async () => ({}));
+    svc.getVersionCached = async () => ({ available: true, version: "codex-cli 1.2.3" });
+    const panel = await svc.getPanelState({ connectError: "startup timeout" });
+    assert.equal(panel.error, "startup timeout");
+    assert.equal(panel.version.version, "codex-cli 1.2.3");
+    assert.equal(rpc.mock.callCount(), 0);
+  });
+
+  await t.test("null reasoningEffort does not inherit cached live config", async () => {
+    const svc = bridge({ effort: "" });
+    svc.cachedPanelData = { codexLiveConfig: { effort: "high" } };
+    svc.rpc = async (method) => {
+      if (method === "thread/start") return { thread: { id: "unknown" }, reasoningEffort: null };
+      if (method === "turn/start") return { turn: { id: "turn-unknown" } };
+      return {};
+    };
+    await svc.chat({ prompt: "run", cwd: tmpDir, waitSeconds: 0 });
+    assert.equal(svc.state.get("unknown").effort, null);
+  });
+
+  await t.test("effort capture, current-project monitor scoping, and zero-RPC cached quota snapshot", async () => {
+    const scopeDir = path.join(tmpDir, "ledger-scope");
+    const svc = new CodexBridgeService(new ConfigStore(scopeDir));
+    const projA = path.join(tmpDir, "proj-alpha");
+    const projB = path.join(tmpDir, "proj-beta");
+    svc.setHostRoots([projA]);
+    svc.client.isRunning = () => true;
+
+    const listCalls = [];
+    svc.rpc = async (method, params) => {
+      if (method === "thread/start") {
+        return { thread: { id: "t-alpha", cwd: params.cwd }, model: "gpt-6.3-astra", reasoningEffort: "high" };
+      }
+      if (method === "turn/start") return { turn: { id: "turn-a1" } };
+      if (method === "thread/loaded/list") return { data: ["t-alpha"] };
+      if (method === "thread/list") {
+        listCalls.push(params);
+        const all = [
+          { id: "t-alpha", cwd: projA, name: "Alpha 任务", updatedAt: 200 },
+          { id: "t-beta", cwd: projB, name: "Beta 外部任务", updatedAt: 250 },
+        ];
+        return { data: params?.cwd ? all.filter((r) => r.cwd === params.cwd) : all };
+      }
+      return {};
+    };
+
+    // 未显式传 effort（跟随本机配置）时，也应捕获 thread/start 返回的 reasoningEffort 并记入账本和线程监控
+    await svc.chat({ prompt: "run", cwd: projA, waitSeconds: 0 });
+    svc.state.handleNotification("thread/tokenUsage/updated", {
+      threadId: "t-alpha",
+      tokenUsage: {
+        total: { inputTokens: 1000, cachedInputTokens: 800, outputTokens: 200, reasoningOutputTokens: 0, totalTokens: 1200 },
+        last: { inputTokens: 1000, cachedInputTokens: 800, outputTokens: 200, reasoningOutputTokens: 0, totalTokens: 1200 },
+      },
+    });
+    svc.state.handleNotification("turn/completed", { threadId: "t-alpha", turn: { id: "turn-a1", status: "completed" } });
+
+    // 额外写入一条 proj-beta 的历史账本记录，验证 currentOnly=true 严格过滤
+    svc.ledger.record({
+      ts: Date.now() + 10,
+      threadId: "t-beta",
+      turnId: "turn-b1",
+      cwd: projB,
+      project: "proj-beta",
+      model: "gpt-6.2-sol",
+      effort: "low",
+      status: "completed",
+      durationMs: 1000,
+      ttftMs: 200,
+      genMs: 800,
+      inputTokens: 500,
+      cachedTokens: 400,
+      outputTokens: 100,
+      totalTokens: 600,
+      cacheRate: 80,
+      tokPerSec: 125,
+    });
+
+    const curMon = await svc.getMonitorState({ currentOnly: true, limit: 20 });
+    assert.equal(curMon.currentProject, "proj-alpha");
+    assert.equal(curMon.activeProject, "proj-alpha");
+    assert.equal(curMon.projectScopeSource, "roots");
+    assert.deepEqual(curMon.threads.map((x) => x.threadId), ["t-alpha"]);
+    assert.equal(curMon.threads[0].effort, "high");
+    assert.equal(curMon.usage.recent.length, 1);
+    assert.equal(curMon.usage.recent[0].effort, "high");
+    assert.ok(listCalls.some((p) => p?.cwd));
+    assert.ok(curMon.projects.includes("proj-alpha") && curMon.projects.includes("proj-beta"));
+
+    // 切到全部项目应能看到两边
+    const allMon = await svc.getMonitorState({ project: "__all__", limit: 20 });
+    assert.equal(allMon.activeProject, null);
+    assert.equal(allMon.threads.length, 2);
+
+    // 收到实时额度推送后，getQuotaCachedSnapshot 应纯内存返回（0 RPC）
+    assert.equal(svc.getQuotaCachedSnapshot(), null);
+    svc.state.handleNotification("account/rateLimits/updated", {
+      rateLimits: {
+        planType: "plus",
+        primary: { usedPercent: 30, windowDurationMins: 300 },
+        secondary: { usedPercent: 45, windowDurationMins: 10080 },
+      },
+    });
+    const cachedQ = svc.getQuotaCachedSnapshot();
+    assert.equal(cachedQ.windows.length, 2);
+    assert.equal(cachedQ.windows[0].remainingPercent, 70);
+    assert.equal(cachedQ.windows[1].remainingPercent, 55);
+  });
 });

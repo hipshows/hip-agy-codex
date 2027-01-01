@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { CodexAppServerClient } from "./app-server.js";
 import { cwdEquals, detectCodexVersionAsync, normalizeCwd } from "./codex-path.js";
 import {
@@ -15,7 +17,7 @@ import {
 } from "./config.js";
 import { ThreadStateManager } from "./state.js";
 import { readPluginMeta } from "./update.js";
-import { extractProjectName, UsageLedger, type UsageLedgerSummary } from "./usage-ledger.js";
+import { extractProjectName, matchesScope, projectKey, UsageLedger, type UsageLedgerSummary } from "./usage-ledger.js";
 
 export interface EnvironmentCheckItem {
   key: string;
@@ -227,6 +229,33 @@ function evaluateQuotaAlert(
   };
 }
 
+function isLikelyProjectCwd(rawCwd: string): boolean {
+  const norm = normalizeCwd(rawCwd);
+  if (!norm) return false;
+  const parsed = path.parse(norm);
+  if (norm === parsed.root || norm === parsed.root.replace(/[\\/]+$/, "")) return false;
+  const home = normalizeCwd(os.homedir());
+  if (home && cwdEquals(norm, home)) return false;
+  const lower = norm.toLowerCase().replace(/\\/g, "/");
+  if (
+    lower.includes("/.gemini/config/plugins/") ||
+    lower.includes("/antigravity/") ||
+    lower.includes("/appdata/") ||
+    lower.includes("/program files") ||
+    lower.startsWith("c:/windows") ||
+    lower.startsWith("/applications/") ||
+    lower.startsWith("/system/") ||
+    lower.startsWith("/usr/")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function extractEffortFromRpc(res: Record<string, unknown>): string | null {
+  return asStr(res.reasoningEffort) || null;
+}
+
 const FULL_RATE_LIMITS_TTL_MS = 15_000;
 
 type CodexVersionInfo = Awaited<ReturnType<typeof detectCodexVersionAsync>>;
@@ -244,7 +273,8 @@ export class CodexBridgeService {
   private cachedVersion: { bin: string; at: number; info: CodexVersionInfo } | null = null;
   private versionInFlight = new Map<string, Promise<CodexVersionInfo>>();
   private threadLocks = new Map<string, Promise<void>>();
-  private removedThreadIds = new Set<string>();
+  private hostRootCwds: string[] = [];
+  private lastActiveCwd: string | null = null;
   private cachedPanelData: {
     at: number;
     account: Record<string, unknown> | null;
@@ -259,6 +289,7 @@ export class CodexBridgeService {
     project: string;
     cwd: string;
     model: string;
+    effort?: string;
     loaded: boolean;
     active: boolean;
     status: string;
@@ -277,7 +308,6 @@ export class CodexBridgeService {
       onRateLimitsUpdate: (rl) => this.handleLiveRateLimits(rl),
       onTurnCompleted: (rec) => this.ledger.record(rec),
       onThreadDeleted: (threadId) => {
-        this.removedThreadIds.add(threadId);
         if (this.cachedRemoteThreads) {
           this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== threadId);
         }
@@ -292,6 +322,81 @@ export class CodexBridgeService {
 
   close(): void {
     this.client.close();
+  }
+
+  async ensureConnected(): Promise<void> {
+    const cfg = this.configStore.load();
+    await this.client.ensureConnected(cfg.codexBin || undefined);
+  }
+
+  setHostRoots(cwds: string[]): void {
+    const unique: string[] = [];
+    for (const raw of cwds) {
+      const norm = normalizeCwd(raw);
+      if (norm && !unique.some((u) => cwdEquals(u, norm))) {
+        unique.push(norm);
+      }
+    }
+    this.hostRootCwds = unique;
+  }
+
+  private noteActiveCwd(cwd?: string | null): void {
+    if (!cwd || !cwd.trim()) return;
+    const norm = normalizeCwd(cwd);
+    if (norm) this.lastActiveCwd = norm;
+  }
+
+  resolveWorkspaceScope(): { cwd: string | null; project: string | null; source: "roots" | "recent" | "cwd" | "ledger" | "none" } {
+    if (this.hostRootCwds.length === 1) {
+      const cwd = this.hostRootCwds[0];
+      return { cwd, project: extractProjectName(cwd), source: "roots" };
+    }
+    if (this.hostRootCwds.length > 1) {
+      const matched = this.lastActiveCwd ? this.hostRootCwds.find((r) => cwdEquals(r, this.lastActiveCwd!)) : undefined;
+      const cwd = matched || this.hostRootCwds[0];
+      return { cwd, project: extractProjectName(cwd), source: "roots" };
+    }
+    if (this.lastActiveCwd) {
+      return { cwd: this.lastActiveCwd, project: extractProjectName(this.lastActiveCwd), source: "recent" };
+    }
+    const procCwd = process.cwd();
+    if (isLikelyProjectCwd(procCwd)) {
+      const norm = normalizeCwd(procCwd);
+      return { cwd: norm, project: extractProjectName(norm), source: "cwd" };
+    }
+    const ledgerCwd = this.ledger.latestCwd();
+    if (ledgerCwd) {
+      const norm = normalizeCwd(ledgerCwd);
+      return { cwd: norm, project: extractProjectName(norm), source: "ledger" };
+    }
+    return { cwd: null, project: null, source: "none" };
+  }
+
+  /**
+   * 纯内存读取最新额度快照（0 RPC、0 外网开销），供侧栏轻量自动刷新同步额度条。
+   */
+  getQuotaCachedSnapshot(): QuotaSnapshot | null {
+    if (!this.lastRateLimitsRaw) return null;
+    const cfg = this.configStore.load();
+    const rl = asObj(this.lastRateLimitsRaw);
+    const windows = parseQuotaWindows(rl);
+    if (windows.length === 0) return null;
+    const allowed =
+      Date.now() - this.lastFullRateLimitsAt < FULL_RATE_LIMITS_TTL_MS ? this.lastOrdinaryUsageAllowed : null;
+    const quotaAlert = evaluateQuotaAlert(windows, cfg, allowed);
+    return {
+      planType: asStr(rl.planType) || undefined,
+      ordinaryUsageAllowed: allowed,
+      windows,
+      sessionTokens: this.state.getSessionTokenTotals(),
+      quotaGuard: {
+        enabled: cfg.quotaGuardEnabled,
+        mode: cfg.quotaGuardMode,
+        threshold5h: cfg.quota5hMinRemainingPercent,
+        thresholdWeekly: cfg.quotaWeeklyMinRemainingPercent,
+      },
+      ...(quotaAlert ? { quotaAlert } : {}),
+    };
   }
 
   private handleLiveRateLimits(rl: Record<string, unknown>): void {
@@ -541,12 +646,16 @@ export class CodexBridgeService {
     return p;
   }
 
-  async getAccount(): Promise<Record<string, unknown>> {
+  async getAccount(opts?: { includeUsageHistory?: boolean; includeVersion?: boolean }): Promise<Record<string, unknown>> {
     const cfg = this.configStore.load();
+    const versionPromise =
+      opts?.includeVersion === false
+        ? Promise.resolve(this.cachedVersion?.info ?? { available: true, version: null, binary: "PATH", resolvedPath: "" })
+        : this.getVersionCached(cfg.codexBin);
     const [versionInfo, accRes, quota] = await Promise.all([
-      this.getVersionCached(cfg.codexBin),
+      versionPromise,
       this.rpc<Record<string, unknown>>("account/read", { refreshToken: false }),
-      this.getQuota({ includeUsageHistory: true, forceRefresh: true }),
+      this.getQuota({ includeUsageHistory: opts?.includeUsageHistory !== false, forceRefresh: true }),
     ]);
 
     const account = asObj(accRes.account);
@@ -570,6 +679,7 @@ export class CodexBridgeService {
   }): Promise<Array<Record<string, unknown>>> {
     const limit = Math.max(1, Math.min(50, opts?.limit ?? 10));
     const normCwd = opts?.cwd ? normalizeCwd(opts.cwd) : undefined;
+    if (normCwd) this.noteActiveCwd(normCwd);
 
     const query = async (cwdFilter?: string) => {
       const res = await this.rpc<{ data?: Array<Record<string, unknown>> }>("thread/list", {
@@ -678,6 +788,7 @@ export class CodexBridgeService {
     if (blocked) return blocked;
 
     const explicitCwd = opts.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : undefined;
+    if (explicitCwd) this.noteActiveCwd(explicitCwd);
     const effectiveModel = (opts.model ?? cfg.model).trim() || undefined;
     const effectiveEffort = (opts.effort ?? cfg.effort).trim() || undefined;
     const effectiveVerbosity: OutputVerbosity = opts.verbosity ?? cfg.verbosity;
@@ -719,10 +830,11 @@ export class CodexBridgeService {
           (asStr(threadObj.cwd) ? normalizeCwd(asStr(threadObj.cwd)) : undefined) ||
           this.state.get(forkSourceId)?.cwd ||
           normalizeCwd(process.cwd());
+        this.noteActiveCwd(effectiveCwd);
         this.state.getOrCreate(activeThreadId, {
           cwd: effectiveCwd,
           model: asStr(forkRes.model) || effectiveModel || "",
-          effort: effectiveEffort ?? null,
+          effort: effectiveEffort ?? extractEffortFromRpc(forkRes),
           serviceTier: effectiveTier,
           loaded: true,
           appliedGuardrailsHash: devInstr.hash,
@@ -750,21 +862,24 @@ export class CodexBridgeService {
             (resumedCwd ? normalizeCwd(resumedCwd) : undefined) ||
             existing?.cwd ||
             normalizeCwd(process.cwd());
+          this.noteActiveCwd(effectiveCwd);
           this.state.getOrCreate(activeThreadId, {
             cwd: effectiveCwd,
             model: asStr(resumeRes.model) || effectiveModel || existing?.model || "",
-            effort: effectiveEffort ?? existing?.effort ?? null,
+            effort: effectiveEffort ?? extractEffortFromRpc(resumeRes),
             serviceTier: effectiveTier,
             loaded: true,
           });
         } else {
           effectiveCwd = explicitCwd || existing?.cwd || normalizeCwd(process.cwd());
+          this.noteActiveCwd(effectiveCwd);
         }
 
         guardrailsHotReloaded = await this.syncThreadGuardrails(activeThreadId, devInstr);
         this.state.getOrCreate(activeThreadId, { cwd: effectiveCwd, loaded: true });
       } else {
         effectiveCwd = explicitCwd || normalizeCwd(process.cwd());
+        this.noteActiveCwd(effectiveCwd);
         const startRes = await this.rpc<Record<string, unknown>>("thread/start", {
           cwd: effectiveCwd,
           ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -781,7 +896,7 @@ export class CodexBridgeService {
         this.state.getOrCreate(activeThreadId, {
           cwd: effectiveCwd,
           model: asStr(startRes.model) || effectiveModel || "",
-          effort: effectiveEffort ?? null,
+          effort: effectiveEffort ?? extractEffortFromRpc(startRes),
           serviceTier: effectiveTier,
           loaded: true,
           appliedGuardrailsHash: devInstr.hash,
@@ -802,7 +917,6 @@ export class CodexBridgeService {
       if (effectiveEffort) turnParams.effort = effectiveEffort;
 
       const st = this.state.getOrCreate(activeThreadId, { loaded: true });
-      this.removedThreadIds.delete(activeThreadId);
       const prevMeta = { model: st.model, effort: st.effort, serviceTier: st.serviceTier };
       // 在发 turn/start 前写入本轮模型与档位，防止极快完成时账本记成上一轮旧模型
       if (effectiveModel) st.model = effectiveModel;
@@ -883,6 +997,7 @@ export class CodexBridgeService {
     if (blocked) return blocked;
 
     const explicitCwd = opts.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : undefined;
+    if (explicitCwd) this.noteActiveCwd(explicitCwd);
     const explicitModel = opts.model?.trim() || undefined;
     const explicitEffort = opts.effort?.trim() || undefined;
     const effectiveModel = (explicitModel ?? cfg.model).trim() || undefined;
@@ -912,10 +1027,11 @@ export class CodexBridgeService {
         });
         activeThreadId = asStr(asObj(startRes.thread).id);
         if (!activeThreadId) throw new Error("为 review 创建线程失败");
+        this.noteActiveCwd(effectiveCwd);
         this.state.getOrCreate(activeThreadId, {
           cwd: effectiveCwd,
           model: asStr(startRes.model) || effectiveModel || "",
-          effort: effectiveEffort ?? null,
+          effort: effectiveEffort ?? extractEffortFromRpc(startRes),
           loaded: true,
           appliedGuardrailsHash: devInstr.hash,
         });
@@ -941,12 +1057,16 @@ export class CodexBridgeService {
           });
           const resumedThread = asObj(resumeRes.thread);
           const resumedCwd = asStr(resumedThread.cwd) || asStr(resumeRes.cwd);
+          const resolvedReviewCwd = explicitCwd || (resumedCwd ? normalizeCwd(resumedCwd) : existing?.cwd || "");
+          this.noteActiveCwd(resolvedReviewCwd);
           this.state.getOrCreate(activeThreadId, {
-            cwd: explicitCwd || (resumedCwd ? normalizeCwd(resumedCwd) : existing?.cwd || ""),
+            cwd: resolvedReviewCwd,
             model: asStr(resumeRes.model) || explicitModel || existing?.model || "",
-            effort: explicitEffort ?? existing?.effort ?? null,
+            effort: effectiveEffort ?? extractEffortFromRpc(resumeRes),
             loaded: true,
           });
+        } else if (existing.cwd) {
+          this.noteActiveCwd(existing.cwd);
         }
         await this.syncThreadGuardrails(activeThreadId, devInstr);
       }
@@ -1249,7 +1369,6 @@ export class CodexBridgeService {
       if (opts.action === "archive") {
         await this.rpc("thread/archive", { threadId });
         this.state.remove(threadId);
-        this.removedThreadIds.add(threadId);
         if (this.cachedRemoteThreads) {
           this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== threadId);
         }
@@ -1267,7 +1386,6 @@ export class CodexBridgeService {
         }
         await this.rpc("thread/delete", { threadId });
         this.state.remove(threadId);
-        this.removedThreadIds.add(threadId);
         if (this.cachedRemoteThreads) {
           this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== threadId);
         }
@@ -1278,13 +1396,108 @@ export class CodexBridgeService {
     });
   }
 
+  private buildKnownProjects(fullUsage: UsageLedgerSummary, remoteThreads: Record<string, unknown>[] = []) {
+    const groups = new Map<string, { name: string; paths: Map<string, string> }>();
+    const add = (proj: string, cwd?: string) => {
+      if (!proj || proj === "未命名工作区") return;
+      const key = projectKey(proj);
+      if (!groups.has(key)) groups.set(key, { name: proj, paths: new Map() });
+      if (cwd) {
+        const paths = groups.get(key)!.paths;
+        const normalized = normalizeCwd(cwd);
+        const id = projectKey(normalized);
+        if (!paths.has(id)) paths.set(id, normalized);
+      }
+    };
+    for (const rootCwd of this.hostRootCwds) add(extractProjectName(rootCwd), rootCwd);
+    if (this.lastActiveCwd) add(extractProjectName(this.lastActiveCwd), this.lastActiveCwd);
+    const procCwd = process.cwd();
+    if (isLikelyProjectCwd(procCwd)) add(extractProjectName(procCwd), procCwd);
+    for (const st of this.state.listTracked()) {
+      if (st.cwd) add(extractProjectName(st.cwd), st.cwd);
+    }
+    for (const prev of this.cachedRemoteThreads ?? []) {
+      add(prev.project, prev.cwd);
+    }
+    for (const t of fullUsage.byThread) {
+      add(t.project, t.cwd);
+    }
+    for (const row of remoteThreads) {
+      const cwd = asStr(row.cwd);
+      if (cwd) add(extractProjectName(cwd), cwd);
+    }
+    const projects: string[] = [];
+    const projectOptions: Array<{ key: string; label: string; cwd?: string }> = [];
+    for (const { name, paths } of groups.values()) {
+      projects.push(name);
+      if (!paths.size) projectOptions.push({ key: name, label: name });
+      for (const [key, cwd] of paths) {
+        const label = paths.size > 1 ? `${name} (${path.dirname(cwd)})` : name;
+        projectOptions.push({ key, label, cwd });
+      }
+    }
+    return { projects, projectOptions };
+  }
+
+  private resolveMonitorFilter(
+    opts: { project?: string; cwd?: string; currentOnly?: boolean } | undefined
+  ): {
+    resolved: ReturnType<CodexBridgeService["resolveWorkspaceScope"]>;
+    filterProject: string | null;
+    filterCwd: string | null;
+  } {
+    const resolved = this.resolveWorkspaceScope();
+    const rawProject = opts?.project?.trim() || "";
+    const rawCwd = opts?.cwd?.trim() ? normalizeCwd(opts.cwd.trim()) : "";
+    if (rawProject === "__all__") {
+      return { resolved, filterProject: null, filterCwd: null };
+    }
+    if (rawCwd) {
+      return { resolved, filterProject: rawProject || extractProjectName(rawCwd), filterCwd: rawCwd };
+    }
+    if (rawProject) {
+      return { resolved, filterProject: rawProject, filterCwd: null };
+    }
+    if (opts?.currentOnly) {
+      return { resolved, filterProject: resolved.project, filterCwd: resolved.cwd };
+    }
+    return { resolved, filterProject: null, filterCwd: null };
+  }
+
+  private monitorUsage(opts?: {
+    threadId?: string; project?: string; cwd?: string; currentOnly?: boolean; model?: string; limit?: number;
+  }) {
+    const scope = this.resolveMonitorFilter(opts);
+    const { filterProject, filterCwd } = scope;
+    const scoped = filterProject || filterCwd || opts?.threadId || opts?.model;
+    const fullUsage = this.ledger.summarize({ limit: scoped ? 1 : opts?.limit });
+    const usage = scoped
+      ? this.ledger.summarize({
+          threadId: opts?.threadId,
+          project: filterProject ?? undefined,
+          cwd: filterCwd ?? undefined,
+          model: opts?.model,
+          limit: opts?.limit,
+        })
+      : fullUsage;
+    return { ...scope, fullUsage, usage };
+  }
+
   async getMonitorState(opts?: {
     threadId?: string;
     project?: string;
+    cwd?: string;
+    currentOnly?: boolean;
     model?: string;
     limit?: number;
   }): Promise<{
     currentProject: string;
+    activeProject: string | null;
+    projectScopeSource: "roots" | "recent" | "cwd" | "ledger" | "none";
+    currentCwd: string | null;
+    projects: string[];
+    projectOptions: Array<{ key: string; label: string; cwd?: string }>;
+    connected: boolean;
     usage: UsageLedgerSummary;
     loadedCount: number;
     activeCount: number;
@@ -1294,6 +1507,7 @@ export class CodexBridgeService {
       project: string;
       cwd: string;
       model: string;
+      effort?: string;
       loaded: boolean;
       active: boolean;
       status: string;
@@ -1305,30 +1519,48 @@ export class CodexBridgeService {
       updatedAt: number;
     }>;
   }> {
-    const usage = this.ledger.summarize(opts);
-    const fullUsage =
-      opts?.threadId || opts?.project || opts?.model ? this.ledger.summarize({ limit: 1 }) : usage;
+    const { resolved, filterProject, filterCwd, fullUsage, usage } = this.monitorUsage(opts);
     const statsByThread = new Map(fullUsage.byThread.map((t) => [t.threadId, t]));
 
     const loadedSet = new Set<string>();
+    let listSucceeded = false;
     let remoteThreads: Array<Record<string, unknown>> = [];
+    let discoveredRemote: Array<Record<string, unknown>> = [];
 
     if (this.client.isRunning()) {
-      const [loadedRes, listRes] = await Promise.all([
-        this.rpc<{ data?: unknown[] }>("thread/loaded/list", {}).catch(() => ({ data: [] })),
-        this.rpc<{ data?: Array<Record<string, unknown>> }>("thread/list", {
-          limit: 20,
+      const fetchList = async (cwdParam?: string | null) => {
+        const res = await this.rpc<{ data?: Array<Record<string, unknown>> }>("thread/list", {
+          limit: cwdParam ? 20 : 25,
+          ...(cwdParam ? { cwd: cwdParam } : {}),
           archived: false,
           sortKey: "updated_at",
-        }).catch(() => ({ data: [] })),
+        }).catch(() => null);
+        return res?.data ?? null;
+      };
+
+      const [loadedRes, listRows] = await Promise.all([
+        this.rpc<{ data?: unknown[] }>("thread/loaded/list", {}).catch(() => ({ data: [] })),
+        fetchList(filterCwd),
       ]);
       if (Array.isArray(loadedRes.data)) {
         for (const id of loadedRes.data) {
           if (typeof id === "string" && id.trim()) loadedSet.add(id.trim());
         }
       }
-      if (Array.isArray(listRes.data)) {
-        remoteThreads = listRes.data;
+      listSucceeded = listRows !== null;
+      remoteThreads = listRows ?? [];
+      discoveredRemote = remoteThreads;
+      // Windows 盘符大小写差异或仅按项目名筛选时，回退拉取再本地精确匹配
+      if (listSucceeded && filterCwd && remoteThreads.length === 0 && process.platform === "win32") {
+        const broader = await fetchList(null);
+        if (broader === null) {
+          listSucceeded = false;
+        } else {
+          discoveredRemote = broader;
+          remoteThreads = broader.filter((row) =>
+            matchesScope({ cwd: asStr(row.cwd), project: extractProjectName(asStr(row.cwd)) }, filterProject, filterCwd)
+          );
+        }
       }
     }
 
@@ -1340,6 +1572,7 @@ export class CodexBridgeService {
         project: string;
         cwd: string;
         model: string;
+        effort?: string;
         loaded: boolean;
         active: boolean;
         status: string;
@@ -1358,17 +1591,24 @@ export class CodexBridgeService {
       const cwd = asStr(row.cwd);
       const st = this.state.get(id);
       const stat = statsByThread.get(id);
+      const effectiveRowCwd = cwd || st?.cwd || stat?.cwd || "";
+      const effectiveRowProject = stat?.project || extractProjectName(effectiveRowCwd);
+      if (!matchesScope({ cwd: effectiveRowCwd, project: effectiveRowProject }, filterProject, filterCwd)) {
+        continue;
+      }
       const updatedSec = typeof row.updatedAt === "number" ? row.updatedAt * 1000 : 0;
       const loaded = loadedSet.has(id) || Boolean(st?.loaded);
       const active = Boolean(st && this.state.hasActiveWork(st));
       const statusObj = asObj(row.status);
       const rawStatus = st?.status && st.status !== "idle" ? st.status : asStr(statusObj.type) || asStr(row.status) || "idle";
+      const effort = st?.effort || stat?.effort || asStr(row.reasoningEffort) || asStr(row.effort) || "";
       merged.set(id, {
         threadId: id,
         title: (asStr(row.name) || asStr(row.preview) || "").replace(/\s+/g, " ").slice(0, 80),
-        project: stat?.project || extractProjectName(cwd || st?.cwd || ""),
-        cwd: cwd || st?.cwd || stat?.cwd || "",
+        project: effectiveRowProject,
+        cwd: effectiveRowCwd,
         model: st?.model || stat?.model || "",
+        ...(effort ? { effort } : {}),
         loaded,
         active,
         status: rawStatus,
@@ -1384,12 +1624,19 @@ export class CodexBridgeService {
     for (const st of this.state.listTracked()) {
       if (merged.has(st.threadId)) continue;
       const stat = statsByThread.get(st.threadId);
+      const effCwd = st.cwd || stat?.cwd || "";
+      const effProj = stat?.project || extractProjectName(effCwd);
+      if (!matchesScope({ cwd: effCwd, project: effProj }, filterProject, filterCwd)) {
+        continue;
+      }
+      const effort = st.effort || stat?.effort || "";
       merged.set(st.threadId, {
         threadId: st.threadId,
         title: "",
-        project: stat?.project || extractProjectName(st.cwd),
-        cwd: st.cwd || stat?.cwd || "",
+        project: effProj,
+        cwd: effCwd,
         model: st.model || stat?.model || "",
+        ...(effort ? { effort } : {}),
         loaded: st.loaded || loadedSet.has(st.threadId),
         active: this.state.hasActiveWork(st),
         status: st.status,
@@ -1405,12 +1652,18 @@ export class CodexBridgeService {
     for (const id of loadedSet) {
       if (merged.has(id)) continue;
       const stat = statsByThread.get(id);
+      const effCwd = stat?.cwd || "";
+      const effProj = stat?.project || "未命名工作区";
+      if (!matchesScope({ cwd: effCwd, project: effProj }, filterProject, filterCwd)) {
+        continue;
+      }
       merged.set(id, {
         threadId: id,
         title: "",
-        project: stat?.project || "未命名工作区",
-        cwd: stat?.cwd || "",
+        project: effProj,
+        cwd: effCwd,
         model: stat?.model || "",
+        ...(stat?.effort ? { effort: stat.effort } : {}),
         loaded: true,
         active: false,
         status: "idle",
@@ -1430,10 +1683,24 @@ export class CodexBridgeService {
     });
     const threads = allSorted.slice(0, 25);
 
-    this.cachedRemoteThreads = threads;
+    if (listSucceeded && !filterProject && !filterCwd) {
+      this.cachedRemoteThreads = threads;
+    } else if (listSucceeded) {
+      const otherScopes = (this.cachedRemoteThreads ?? []).filter((t) => !matchesScope(t, filterProject, filterCwd));
+      const mergedCache = new Map(otherScopes.map((t) => [t.threadId, t]));
+      for (const t of threads) mergedCache.set(t.threadId, t);
+      this.cachedRemoteThreads = [...mergedCache.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 40);
+    }
 
     return {
-      currentProject: extractProjectName(process.cwd()),
+      currentProject: resolved.project || "",
+      activeProject: filterProject,
+      projectScopeSource: resolved.source,
+      currentCwd: resolved.cwd,
+      ...this.buildKnownProjects(fullUsage, discoveredRemote),
+      connected: this.client.isRunning(),
       usage,
       loadedCount: allSorted.filter((t) => t.loaded).length,
       activeCount: allSorted.filter((t) => t.active).length,
@@ -1441,9 +1708,9 @@ export class CodexBridgeService {
     };
   }
 
-  getMonitorStateFast(opts?: { limit?: number }) {
-    const usage = this.ledger.summarize({ limit: opts?.limit ?? 200 });
-    const statsByThread = new Map(usage.byThread.map((t) => [t.threadId, t]));
+  getMonitorStateFast(opts?: { limit?: number; project?: string; cwd?: string; currentOnly?: boolean }) {
+    const { resolved, filterProject, filterCwd, fullUsage, usage } = this.monitorUsage({ ...opts, limit: opts?.limit ?? 200 });
+    const statsByThread = new Map(fullUsage.byThread.map((t) => [t.threadId, t]));
     const merged = new Map<
       string,
       {
@@ -1452,6 +1719,7 @@ export class CodexBridgeService {
         project: string;
         cwd: string;
         model: string;
+        effort?: string;
         loaded: boolean;
         active: boolean;
         status: string;
@@ -1465,10 +1733,13 @@ export class CodexBridgeService {
     >();
 
     for (const prev of this.cachedRemoteThreads ?? []) {
+      if (!matchesScope(prev, filterProject, filterCwd)) continue;
       const st = this.state.get(prev.threadId);
       const stat = statsByThread.get(prev.threadId);
+      const effort = st?.effort || stat?.effort || prev.effort || "";
       merged.set(prev.threadId, {
         ...prev,
+        ...(effort ? { effort } : {}),
         loaded: st ? st.loaded : prev.loaded,
         active: st ? this.state.hasActiveWork(st) : false,
         status: st?.status || prev.status,
@@ -1484,12 +1755,17 @@ export class CodexBridgeService {
     for (const st of this.state.listTracked()) {
       if (merged.has(st.threadId)) continue;
       const stat = statsByThread.get(st.threadId);
+      const effCwd = st.cwd || stat?.cwd || "";
+      const effProj = stat?.project || extractProjectName(effCwd);
+      if (!matchesScope({ cwd: effCwd, project: effProj }, filterProject, filterCwd)) continue;
+      const effort = st.effort || stat?.effort || "";
       merged.set(st.threadId, {
         threadId: st.threadId,
         title: "",
-        project: stat?.project || extractProjectName(st.cwd),
-        cwd: st.cwd || stat?.cwd || "",
+        project: effProj,
+        cwd: effCwd,
         model: st.model || stat?.model || "",
+        ...(effort ? { effort } : {}),
         loaded: st.loaded,
         active: this.state.hasActiveWork(st),
         status: st.status,
@@ -1502,26 +1778,6 @@ export class CodexBridgeService {
       });
     }
 
-    for (const stat of usage.byThread) {
-      if (merged.has(stat.threadId) || this.removedThreadIds.has(stat.threadId)) continue;
-      merged.set(stat.threadId, {
-        threadId: stat.threadId,
-        title: "",
-        project: stat.project,
-        cwd: stat.cwd,
-        model: stat.model,
-        loaded: false,
-        active: false,
-        status: "idle",
-        turns: stat.turns,
-        totalTokens: stat.totalTokens,
-        avgTtftMs: stat.avgTtftMs,
-        cacheRate: stat.cacheRate,
-        avgTokPerSec: stat.avgTokPerSec,
-        updatedAt: stat.lastTs,
-      });
-    }
-
     const allSorted = [...merged.values()].sort((a, b) => {
       if (a.active !== b.active) return a.active ? -1 : 1;
       if (a.loaded !== b.loaded) return a.loaded ? -1 : 1;
@@ -1530,7 +1786,12 @@ export class CodexBridgeService {
     const threads = allSorted.slice(0, 25);
 
     return {
-      currentProject: extractProjectName(process.cwd()),
+      currentProject: resolved.project || "",
+      activeProject: filterProject,
+      projectScopeSource: resolved.source,
+      currentCwd: resolved.cwd,
+      ...this.buildKnownProjects(fullUsage),
+      connected: this.client.isRunning(),
       usage,
       loadedCount: allSorted.filter((t) => t.loaded).length,
       activeCount: allSorted.filter((t) => t.active).length,
@@ -1594,7 +1855,7 @@ export class CodexBridgeService {
     };
   }
 
-  async getPanelState(opts?: { forceVersion?: boolean }): Promise<{
+  async getPanelState(opts?: { forceVersion?: boolean; lightweight?: boolean; connectError?: string }): Promise<{
     pluginVersion: string;
     platform: string;
     config: CodexControlConfig;
@@ -1609,20 +1870,28 @@ export class CodexBridgeService {
     error: string | null;
   }> {
     const initConfig = this.configStore.load();
-    const versionPromise = this.getVersionCached(initConfig.codexBin, Boolean(opts?.forceVersion));
+    const lightweight = Boolean(opts?.lightweight);
+    const versionPromise = lightweight
+      ? Promise.resolve(
+          this.cachedPanelData?.version ??
+            this.cachedVersion?.info ?? { available: true, version: null, binary: "PATH", resolvedPath: "" }
+        )
+      : this.getVersionCached(initConfig.codexBin, Boolean(opts?.forceVersion));
     let account: Record<string, unknown> | null = null;
     let models: CompactModelInfo[] = [];
     let codexLiveConfig: CodexLiveConfig | null = null;
-    let error: string | null = null;
+    let error = opts?.connectError ?? null;
 
-    try {
-      [account, models, codexLiveConfig] = await Promise.all([
-        this.getAccount(),
-        this.getModels(),
-        this.getCodexLiveConfig(),
-      ]);
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+    if (error === null) {
+      try {
+        [account, models, codexLiveConfig] = await Promise.all([
+          this.getAccount({ includeUsageHistory: !lightweight, includeVersion: !lightweight }),
+          this.getModels(),
+          this.getCodexLiveConfig(),
+        ]);
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      }
     }
 
     const version = await versionPromise;
@@ -1635,49 +1904,68 @@ export class CodexBridgeService {
     const loggedIn = Boolean(account && (account as { loggedIn?: boolean }).loggedIn);
     const appServerOk = !error && this.client.isRunning();
 
-    const environment: EnvironmentCheckItem[] = [
-      {
-        key: "node",
-        label: "Node.js",
-        ok: nodeOk,
-        value: `v${process.versions.node}`,
-        hint: nodeOk ? undefined : "建议升级至 Node.js 20+",
-      },
-      {
-        key: "cli",
-        label: "Codex CLI",
-        ok: version.available,
-        value: version.available ? `v${cliVerClean || "已安装"}` : "未检测到",
-        ...(version.available
-          ? { tooltip: version.resolvedPath }
-          : { hint: "请运行：npm install -g @openai/codex" }),
-      },
-      {
-        key: "auth",
-        label: "登录状态",
-        ok: loggedIn,
-        value: loggedIn ? "已复用系统登录" : "未登录",
-        ...(loggedIn ? {} : { hint: "请在终端运行：codex login" }),
-      },
-      {
-        key: "app-server",
-        label: "App-Server 引擎",
-        ok: appServerOk,
-        value: appServerOk ? `已连通 · ${models.length} 个模型` : "未连通",
-        ...(appServerOk ? {} : { hint: error || "请检查 Codex CLI 安装" }),
-      },
-    ];
+    const environment: EnvironmentCheckItem[] = lightweight
+      ? (this.cachedPanelData?.environment ?? [])
+      : [
+          {
+            key: "node",
+            label: "Node.js",
+            ok: nodeOk,
+            value: `v${process.versions.node}`,
+            hint: nodeOk ? undefined : "建议升级至 Node.js 20+",
+          },
+          {
+            key: "cli",
+            label: "Codex CLI",
+            ok: version.available,
+            value: version.available ? `v${cliVerClean || "已安装"}` : "未检测到",
+            ...(version.available
+              ? { tooltip: version.resolvedPath }
+              : { hint: "请运行：npm install -g @openai/codex" }),
+          },
+          {
+            key: "auth",
+            label: "登录状态",
+            ok: loggedIn,
+            value: loggedIn ? "已复用系统登录" : "未登录",
+            ...(loggedIn ? {} : { hint: "请在终端运行：codex login" }),
+          },
+          {
+            key: "app-server",
+            label: "App-Server 引擎",
+            ok: appServerOk,
+            value: appServerOk ? `已连通 · ${models.length} 个模型` : "未连通",
+            ...(appServerOk ? {} : { hint: error || "请检查 Codex CLI 安装" }),
+          },
+        ];
 
     const platform = process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : process.platform;
 
     if (!error) {
+      const previous = this.cachedPanelData?.account;
+      if (lightweight && account && previous) {
+        const prevEmail = asStr(previous.email);
+        const curEmail = asStr(account.email);
+        const sameAccount =
+          Boolean(account.loggedIn && previous.loggedIn) &&
+          (prevEmail || curEmail
+            ? prevEmail === curEmail
+            : asStr(account.accountType) === asStr(previous.accountType));
+        if (sameAccount) {
+          const prevQuota = asObj(previous.quota);
+          const carry: Record<string, unknown> = {};
+          if (prevQuota.todayTokens !== undefined) carry.todayTokens = prevQuota.todayTokens;
+          if (prevQuota.lifetimeTokens !== undefined) carry.lifetimeTokens = prevQuota.lifetimeTokens;
+          account.quota = { ...carry, ...asObj(account.quota) };
+        }
+      }
       this.cachedPanelData = {
         at: Date.now(),
         account,
         models,
         codexLiveConfig,
-        environment,
-        version,
+        environment: environment.length > 0 ? environment : (this.cachedPanelData?.environment ?? []),
+        version: version.version ? version : (this.cachedPanelData?.version ?? version),
       };
     }
 

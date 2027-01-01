@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { cwdEquals } from "./codex-path.js";
 
 export interface TurnMetricRecord {
   ts: number;
@@ -40,6 +41,7 @@ export interface ThreadUsageStat {
   cwd: string;
   project: string;
   model: string;
+  effort?: string;
   turns: number;
   inputTokens: number;
   cachedTokens: number;
@@ -86,6 +88,20 @@ export function extractProjectName(cwd: string): string {
   if (!cleaned) return "未命名工作区";
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || cleaned;
+}
+
+export function projectKey(value: string): string {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+export function matchesScope(
+  item: { cwd?: string; project?: string },
+  filterProject: string | null,
+  filterCwd: string | null
+): boolean {
+  if (filterCwd && item.cwd) return cwdEquals(item.cwd, filterCwd);
+  if (!filterProject) return true;
+  return projectKey(item.project || extractProjectName(item.cwd || "")) === projectKey(filterProject);
 }
 
 function round1(n: number): number {
@@ -277,6 +293,14 @@ export class UsageLedger {
     }
   }
 
+  latestCwd(): string | null {
+    const all = this.ensureLoaded();
+    for (let i = all.length - 1; i >= 0; i--) {
+      if (all[i].cwd && all[i].cwd.trim()) return all[i].cwd;
+    }
+    return null;
+  }
+
   recentForThread(threadId: string, limit = 200): TurnMetricRecord[] {
     const id = threadId.trim();
     if (!id) return [];
@@ -292,18 +316,20 @@ export class UsageLedger {
   summarize(opts?: {
     threadId?: string;
     project?: string;
+    cwd?: string;
     model?: string;
     limit?: number;
   }): UsageLedgerSummary {
     const all = this.ensureLoaded();
     const filterThread = opts?.threadId?.trim() || "";
-    const filterProject = opts?.project?.trim() || "";
+    const filterCwd = opts?.cwd?.trim() || null;
+    const filterProject = opts?.project?.trim() || (filterCwd ? extractProjectName(filterCwd) : null);
     const filterModel = opts?.model?.trim() || "";
     const hasFilter = Boolean(filterThread || filterProject || filterModel);
     const filtered = hasFilter
       ? all.filter((r) => {
           if (filterThread && r.threadId !== filterThread) return false;
-          if (filterProject && r.project !== filterProject) return false;
+          if (!matchesScope(r, filterProject, filterCwd)) return false;
           if (filterModel && r.model !== filterModel) return false;
           return true;
         })
@@ -333,6 +359,7 @@ export class UsageLedger {
         cwd: string;
         project: string;
         model: string;
+        effort: string;
         turns: number;
         input: number;
         cached: number;
@@ -387,6 +414,7 @@ export class UsageLedger {
           cwd: r.cwd,
           project: r.project,
           model: mKey,
+          effort: r.effort || "",
           turns: 0,
           input: 0,
           cached: 0,
@@ -404,6 +432,7 @@ export class UsageLedger {
       if (r.cwd) t.cwd = r.cwd;
       if (r.project) t.project = r.project;
       if (mKey && mKey !== "unknown") t.model = mKey;
+      if (r.effort) t.effort = r.effort;
       t.input += r.inputTokens;
       t.cached += r.cachedTokens;
       t.output += r.outputTokens;
@@ -439,6 +468,7 @@ export class UsageLedger {
         cwd: t.cwd,
         project: t.project,
         model: t.model,
+        ...(t.effort ? { effort: t.effort } : {}),
         turns: t.turns,
         inputTokens: t.input,
         cachedTokens: t.cached,

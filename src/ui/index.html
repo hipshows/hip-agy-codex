@@ -1066,13 +1066,92 @@
     .toast.warn { color: var(--warn); }
     .toast.err { color: var(--danger); }
 
-    /* 双表面彻底分离：左侧全局设置页 vs 聊天框全高状态监控栏 */
+    /* 双表面彻底分离：启动态先隐藏双表面仅显示过渡层，握手完再切主界面或侧栏 */
+    body.surface-boot {
+      height: 100vh;
+      overflow: hidden;
+    }
+    body.surface-boot #paneRoot,
+    body.surface-boot #globalRoot { display: none; }
     body.surface-global #paneRoot { display: none; }
     body.surface-pane {
       height: 100vh;
       overflow: hidden;
     }
     body.surface-pane #globalRoot { display: none; }
+
+    /* 简洁启动过渡层（Flexoki 自适应深浅色，淡出后 display:none 零 GPU/CPU 占用） */
+    .boot-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 200;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 1;
+      transition: opacity 0.18s ease-out;
+    }
+    .boot-overlay.fade-out {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .boot-overlay.gone {
+      display: none;
+    }
+    .boot-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 13px;
+      transform: translateY(-8px);
+      user-select: none;
+    }
+    .boot-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--tx);
+    }
+    .boot-logo {
+      width: 22px;
+      height: 22px;
+      color: var(--tx);
+      display: block;
+    }
+    .boot-title {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--tx);
+      line-height: 1.2;
+    }
+    .boot-track {
+      position: relative;
+      width: 132px;
+      height: 2px;
+      border-radius: 999px;
+      background: var(--ui);
+      overflow: hidden;
+    }
+    .boot-bar {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 42%;
+      border-radius: 999px;
+      background: var(--accent);
+      animation: boot-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    @keyframes boot-slide {
+      0% { left: -42%; }
+      100% { left: 100%; }
+    }
+    .boot-hint {
+      font-size: 12px;
+      color: var(--tx-3);
+      letter-spacing: 0.01em;
+    }
 
     /* 聊天框右侧栏：Logo名称+在线文字刷新 -> 无框细额度条 -> 对话与详情 / 快捷设置 两 Tab */
     .pane-shell {
@@ -1238,18 +1317,28 @@
     }
     .pane-tab-panel.active { display: flex; }
 
-    /* 「对话与详情」上下联动区：上对话列表（限高可滚），下调用详情（占满剩余高度） */
+    /* 「对话与详情」上下联动区：始终展示对话区，有对话时支持中间分割条拖动调节 */
     .pane-threads-section {
-      display: none;
+      display: flex;
       flex-direction: column;
       flex-shrink: 0;
-      padding-bottom: 12px;
-      margin-bottom: 14px;
-      border-bottom: 1px solid var(--ui);
+      min-height: 0;
+      max-height: min(216px, 40%);
+      overflow: hidden;
     }
-    .pane-threads-section.show { display: flex; }
+    .pane-threads-section.empty-threads {
+      flex: 0 0 auto !important;
+      min-height: 0 !important;
+      max-height: none !important;
+    }
+    .pane-threads-section.custom-size {
+      flex: 0 0 var(--pane-threads-pct, 36%);
+      min-height: 76px;
+      max-height: calc(100% - 134px);
+    }
     .pane-threads-list {
-      max-height: min(192px, 34vh);
+      flex: 1;
+      min-height: 0;
       overflow-y: auto;
       scrollbar-width: thin;
       scrollbar-color: var(--ui-3) transparent;
@@ -1260,6 +1349,75 @@
     .pane-threads-list .thread-item {
       padding: 7px 7px;
       border-radius: 4px;
+    }
+    /* 上下分区拖动调节条：静息为细线零干扰，悬停/拖拽亮出微弱手柄 */
+    .pane-splitter {
+      position: relative;
+      height: 16px;
+      margin: 4px 0;
+      flex-shrink: 0;
+      cursor: row-resize;
+      user-select: none;
+      touch-action: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      outline: none;
+    }
+    #paneThreadsSection.empty-threads + .pane-splitter {
+      height: 1px;
+      margin: 8px 0 12px;
+      cursor: default;
+      pointer-events: none;
+    }
+    #paneThreadsSection.empty-threads + .pane-splitter::after {
+      display: none;
+    }
+    .pane-splitter::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: 1px;
+      background: var(--ui);
+      transform: translateY(-50%);
+      transition: background-color 0.12s ease, height 0.12s ease;
+    }
+    .pane-splitter::after {
+      content: "";
+      position: relative;
+      z-index: 1;
+      width: 24px;
+      height: 3px;
+      border-radius: 999px;
+      background: var(--ui-3);
+      opacity: 0.42;
+      transition: opacity 0.14s ease, width 0.14s ease, background-color 0.14s ease;
+    }
+    .pane-splitter:hover::before,
+    .pane-splitter:focus-visible::before {
+      background: var(--ui-3);
+      height: 1.5px;
+    }
+    .pane-splitter:hover::after,
+    .pane-splitter:focus-visible::after {
+      width: 32px;
+      opacity: 0.92;
+    }
+    .pane-splitter.dragging::before {
+      background: var(--accent);
+      height: 2px;
+    }
+    .pane-splitter.dragging::after {
+      width: 36px;
+      opacity: 1;
+      background: var(--accent);
+    }
+    body.pane-resizing,
+    body.pane-resizing * {
+      cursor: row-resize !important;
+      user-select: none !important;
     }
     .pane-details-section {
       flex: 1;
@@ -1307,20 +1465,84 @@
       .pane-quick-rows .ctrl-w { width: 100%; }
     }
 
-    /* 调用详情表随侧栏宽窄三档列响应（严格列序：时间 | 模型 | 首字 | 缓存 | 速度 | 消耗） */
-    .col-wide { display: none; }
+    /* 调用详情表 4 档精准列响应（严格列序：时间 | 模型+强度 | 首字 | 缓存 | 速度 | 消耗）
+       Chrome 实测最宽样本（23:59:59 + gpt-6.3-astra xhigh + 128.4 tok/s + 999.9K）零溢出断点：
+       - ≥ 424px：全部 6 列 + 完整时间 HH:MM:SS
+       - 384~423px：全部 6 列 + 短时间 HH:MM（紧缩内边距）
+       - 334~383px：5 列（隐藏消耗）
+       - < 334px：4 列（再隐藏首字） */
+    .col-wide { display: table-cell; }
+    .col-mid { display: table-cell; }
     .time-short { display: none; }
-    @media (min-width: 560px) {
-      .col-wide { display: table-cell; }
+    #paneTurnsScroll .m-table { font-size: 12px; }
+    #paneTurnsScroll .m-table th,
+    #paneTurnsScroll .m-table td { padding: 6px 4px; }
+    #paneTurnsScroll .m-table .model-cell { max-width: 148px; }
+    @media (min-width: 480px) {
+      #paneTurnsScroll .m-table { font-size: 12.5px; }
+      #paneTurnsScroll .m-table th,
+      #paneTurnsScroll .m-table td { padding: 6px 5px; }
+      #paneTurnsScroll .m-table .model-cell { max-width: 185px; }
     }
-    @media (max-width: 380px) {
-      .pane-shell { padding: 8px 10px 6px; }
-      .col-mid { display: none; }
+    @media (max-width: 423px) {
+      .pane-shell { padding: 10px 12px 6px; }
       .time-full { display: none; }
       .time-short { display: inline; }
-      .m-table { font-size: 12px; }
-      .m-table th, .m-table td { padding: 6px 4px; }
-      .m-table .model-cell { max-width: 110px; }
+      #paneTurnsScroll .m-table th,
+      #paneTurnsScroll .m-table td { padding: 6px 3px; }
+      #paneTurnsScroll .m-table .model-cell { max-width: 126px; }
+    }
+    @media (max-width: 383px) {
+      .pane-shell { padding: 8px 10px 6px; }
+      .col-wide { display: none; }
+      #paneTurnsScroll .m-table .model-cell { max-width: 118px; }
+    }
+    @media (max-width: 333px) {
+      .col-mid { display: none; }
+      #paneTurnsScroll .m-table .model-cell { max-width: 112px; }
+    }
+    @media (max-width: 300px) {
+      #paneTurnsScroll .m-table .model-cell { max-width: 92px; }
+    }
+
+    /* 侧栏极简项目切换（仅多项目时显示，与对话标题同行不占垂直空间） */
+    .scope-btn {
+      border: none;
+      background: transparent;
+      color: var(--tx-2);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 170px;
+      white-space: nowrap;
+      transition: background-color 0.12s ease, color 0.12s ease;
+    }
+    .scope-btn:hover { background: var(--ui); color: var(--tx); }
+    .scope-btn-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .scope-caret {
+      font-size: 10px;
+      opacity: 0.7;
+      flex-shrink: 0;
+    }
+    .ctx-item.active-scope {
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .pane-threads-empty {
+      padding: 4px 2px 4px;
+      font-size: 12px;
+      color: var(--tx-3);
     }
 
     /* 左侧全屏主界面：分组清晰、图标优雅、左下角三行账号名片、全 4 页统一宽 */
@@ -1446,7 +1668,12 @@
     .ctx-menu {
       position: fixed;
       z-index: 120;
-      min-width: 144px;
+      min-width: min(144px, calc(100vw - 16px));
+      max-height: min(280px, calc(100vh - 16px));
+      max-width: calc(100vw - 16px);
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--ui-3) transparent;
       padding: 4px;
       border-radius: var(--r);
       border: 1px solid var(--ui-2);
@@ -1456,8 +1683,14 @@
       flex-direction: column;
       gap: 1px;
     }
+    .ctx-menu::-webkit-scrollbar { width: 5px; }
+    .ctx-menu::-webkit-scrollbar-track { background: transparent; }
+    .ctx-menu::-webkit-scrollbar-thumb { background: var(--ui-3); border-radius: 999px; }
     .ctx-menu.open { display: flex; }
     .ctx-item {
+      flex-shrink: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
       width: 100%;
       border: none;
       background: transparent;
@@ -1474,6 +1707,7 @@
       gap: 10px;
       white-space: nowrap;
     }
+    #paneScopeMenu .ctx-item { display: block; }
     .ctx-item:hover:not(:disabled) { background: var(--ui); }
     .ctx-item:disabled { opacity: 0.38; cursor: not-allowed; }
     .ctx-item.danger { color: var(--danger); }
@@ -1523,7 +1757,7 @@
       body.surface-global .page {
         max-width: 1116px;
         margin: 0 auto;
-        padding: 24px 28px 36px;
+        padding: 16px 28px 20px;
         display: grid;
         grid-template-columns: 236px minmax(0, 1fr);
         gap: 36px;
@@ -1531,13 +1765,37 @@
       }
       body.surface-global .global-rail {
         position: sticky;
-        top: 24px;
-        min-height: calc(100vh - 52px);
+        top: 16px;
+        min-height: calc(100vh - 36px);
         display: flex;
         flex-direction: column;
-        gap: 16px;
+        gap: 14px;
         padding-right: 18px;
         border-right: 1px solid var(--ui);
+      }
+      body.surface-global .main-topbar {
+        padding: 2px 0 10px;
+        margin-bottom: 0;
+        min-height: 40px;
+      }
+      body.surface-global .section {
+        padding: 13px 0;
+      }
+      body.surface-global .section-head {
+        margin-bottom: 8px;
+      }
+      body.surface-global .row {
+        min-height: 40px;
+        padding: 6px 0;
+      }
+      body.surface-global .row-label .desc {
+        margin-top: 1px;
+      }
+      body.surface-global .env-item {
+        padding: 6px 0;
+      }
+      body.surface-global .quota-sub {
+        margin-top: 7px;
       }
       body.surface-global .header {
         align-items: center;
@@ -1671,9 +1929,30 @@
     .m-table .cache-hi { color: var(--ok); font-weight: 600; }
     .m-table .cache-mid { color: var(--warn); }
     .m-table .model-cell {
-      max-width: 140px;
+      max-width: 168px;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .model-wrap {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      max-width: 100%;
+      min-width: 0;
+      vertical-align: bottom;
+    }
+    .model-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .effort-tag {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--tx-3);
+      flex-shrink: 0;
+      letter-spacing: -0.02em;
     }
     .m-empty {
       padding: 24px 0;
@@ -1792,7 +2071,23 @@
     .act-btn:disabled { opacity: 0.35; cursor: not-allowed; }
   </style>
 </head>
-<body class="surface-global">
+<body class="surface-boot">
+  <!-- 启动过渡层：填补冷启动/数据读取窗口，首帧自动匹配深浅主题 -->
+  <div id="bootOverlay" class="boot-overlay" role="status" aria-live="polite">
+    <div class="boot-box">
+      <div class="boot-brand">
+        <svg class="boot-logo" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M1.5 3.75L5.75 8L1.5 12.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8.5 7.75C9.75 4.75 10.6 3.1 11.45 3.1C12.3 3.1 13.15 4.75 14.4 7.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8.5 12.25H14.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+        <span class="boot-title">hip-agy-codex</span>
+      </div>
+      <div class="boot-track" aria-hidden="true"><div class="boot-bar"></div></div>
+      <div id="bootHint" class="boot-hint">正在连接面板...</div>
+    </div>
+  </div>
+
   <!-- 表面 1：聊天框右侧栏（Logo名称版本+在线文字刷新 -> 无框细额度条 -> 对话与详情 / 快捷设置） -->
   <div id="paneRoot" class="pane-shell">
     <header class="pane-header">
@@ -1804,7 +2099,7 @@
         </svg>
         <span class="brand-text">
           <h1 class="title">hip-agy-codex</h1>
-          <span id="paneVer" class="ver-tag">0.1.3</span>
+          <span id="paneVer" class="ver-tag">0.1.4</span>
         </span>
       </div>
       <div class="pane-right">
@@ -1839,9 +2134,12 @@
       <section id="paneThreadsSection" class="pane-threads-section">
         <div class="pane-sec-head">
           <span class="pane-sec-title">对话</span>
+          <button id="btnPaneScope" class="scope-btn" type="button" style="display:none;" title="切换侧栏显示的项目范围"></button>
         </div>
         <div id="paneThreadsScroll" class="pane-threads-list thread-list"></div>
       </section>
+
+      <div id="paneSplitter" class="pane-splitter" role="separator" aria-orientation="horizontal" aria-label="拖动调节对话与调用详情高度" title="拖动调节高度，双击恢复默认" tabindex="0"></div>
 
       <section class="pane-details-section">
         <div class="pane-sec-head">
@@ -1954,7 +2252,7 @@
           <button id="btnToggleEmail" class="eye-btn" type="button" title="显示账号" aria-label="显示或隐藏账号" style="display:none;"></button>
         </div>
         <div id="railEmailMeta" class="rail-email"></div>
-        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.3</span><span id="railCliMeta"></span></div>
+        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.4</span><span id="railCliMeta"></span></div>
       </div>
     </aside>
 
@@ -1968,7 +2266,7 @@
         </div>
         <button id="btnRefresh" class="btn top-act-btn" type="button">刷新</button>
         <div class="save-group">
-          <button id="btnSave" class="btn primary save-btn" type="button">保存并生效 <span class="kbd" id="saveKbd">Ctrl+S</span></button>
+          <button id="btnSave" disabled class="btn primary save-btn" type="button">保存并生效 <span class="kbd" id="saveKbd">Ctrl+S</span></button>
         </div>
       </div>
     </div>
@@ -2092,7 +2390,7 @@
           <div class="row">
             <div class="row-label">
               <div class="name">当前版本</div>
-              <div id="updateStatusText" class="desc update-status">v0.1.3</div>
+              <div id="updateStatusText" class="desc update-status">v0.1.4</div>
             </div>
             <div class="row-ctrl">
               <button id="btnCheckUpdate" class="btn link" type="button">检查更新</button>
@@ -2259,6 +2557,9 @@
     <div class="ctx-sep" aria-hidden="true"></div>
     <button id="ctxDelete" class="ctx-item danger" type="button" role="menuitem">删除会话</button>
   </div>
+
+  <!-- 侧栏项目切换弹出菜单（仅存在多个项目时可用） -->
+  <div id="paneScopeMenu" class="ctx-menu" role="menu" aria-label="项目范围"></div>
 
   <!--__INLINE_SCRIPT__-->
 </body>

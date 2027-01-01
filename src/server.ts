@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { DEFAULT_GUARDRAILS } from "./config.js";
 import { CodexBridgeService } from "./service.js";
@@ -64,6 +65,41 @@ const pluginMeta = readPluginMeta();
 const server = new McpServer({
   name: "hip-agy-codex",
   version: pluginMeta.version,
+});
+
+let rootsSyncSeq = 0;
+async function syncHostRoots(): Promise<void> {
+  try {
+    const caps = server.server.getClientCapabilities();
+    if (!caps?.roots) return;
+    const seq = ++rootsSyncSeq;
+    const res = await server.server.listRoots();
+    if (seq !== rootsSyncSeq) return;
+    const cwds: string[] = [];
+    for (const r of res?.roots ?? []) {
+      const uri = typeof r?.uri === "string" ? r.uri : "";
+      if (!uri) continue;
+      if (uri.startsWith("file://")) {
+        try {
+          cwds.push(fileURLToPath(uri));
+        } catch {
+          /* 忽略异常 URI */
+        }
+      } else if (!uri.includes("://")) {
+        cwds.push(uri);
+      }
+    }
+    service.setHostRoots(cwds);
+  } catch {
+    /* 宿主未启用 roots/list 时静默回退 */
+  }
+}
+
+server.server.oninitialized = () => {
+  void syncHostRoots();
+};
+server.server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
+  void syncHostRoots();
 });
 
 // ---------------------------------------------------------------------------
@@ -368,14 +404,32 @@ server.registerTool(
     description: "App-only: fetch live Codex account, models, hot config, and usage monitor.",
     inputSchema: {
       includeRecent: z.boolean().optional(),
+      currentOnly: z.boolean().optional(),
+      project: z.string().optional(),
+      cwd: z.string().optional(),
+      lightweight: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
   async (args) => {
     const includeRecent = args?.includeRecent !== false;
-    // 串行等待 getPanelState() 完成首连握手，再查询远端线程列表，避免冷启动首开漏拉会话
-    const state = await service.getPanelState();
-    const rawMonitor = await service.getMonitorState({ limit: includeRecent ? 200 : 1 }).catch(() => null);
+    // 先确保单长驻 app-server 握手就绪，再把账号/模型查询与线程列表彻底并行，缩短冷启动过渡时长
+    const connectError = await service.ensureConnected().then(
+      () => undefined,
+      (err) => err instanceof Error ? err.message : String(err)
+    );
+    const scope = {
+      limit: includeRecent ? 200 : 1,
+      currentOnly: Boolean(args?.currentOnly),
+      project: args?.project,
+      cwd: args?.cwd,
+    };
+    const [state, rawMonitor] = await Promise.all([
+      service.getPanelState({ lightweight: Boolean(args?.lightweight), connectError }),
+      connectError !== undefined
+        ? service.getMonitorStateFast(scope)
+        : service.getMonitorState(scope).catch(() => null),
+    ]);
     const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
     return {
       content: [{ type: "text" as const, text: "ok" }],
@@ -395,10 +449,13 @@ server.registerTool(
     inputSchema: {
       threadId: z.string().optional(),
       project: z.string().optional(),
+      cwd: z.string().optional(),
+      currentOnly: z.boolean().optional(),
       model: z.string().optional(),
       limit: z.number().int().min(1).max(200).optional(),
       includeRecent: z.boolean().optional(),
       recentOnly: z.boolean().optional(),
+      includeQuotaCache: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -415,13 +472,19 @@ server.registerTool(
       const rawMonitor = await service.getMonitorState({
         threadId: args?.threadId,
         project: args?.project,
+        cwd: args?.cwd,
+        currentOnly: Boolean(args?.currentOnly),
         model: args?.model,
         limit: includeRecent ? (args?.limit ?? 80) : 1,
       });
       const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
+      const cachedQuota = args?.includeQuotaCache ? service.getQuotaCachedSnapshot() : null;
       return {
         content: [{ type: "text" as const, text: "ok" }],
-        structuredContent: monitor as unknown as Record<string, unknown>,
+        structuredContent: {
+          ...(monitor as unknown as Record<string, unknown>),
+          ...(cachedQuota ? { quota: cachedQuota } : {}),
+        },
       };
     } catch (err) {
       return toErrorResult(err);
@@ -439,6 +502,9 @@ server.registerTool(
       threadId: z.string().optional(),
       threadIds: z.array(z.string()).optional(),
       includeRecent: z.boolean().optional(),
+      currentOnly: z.boolean().optional(),
+      project: z.string().optional(),
+      cwd: z.string().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -446,7 +512,14 @@ server.registerTool(
     try {
       const includeRecent = args?.includeRecent !== false;
       const res = await service.manageThread(args);
-      const rawMonitor = await service.getMonitorState({ limit: includeRecent ? 200 : 1 }).catch(() => null);
+      const rawMonitor = await service
+        .getMonitorState({
+          limit: includeRecent ? 200 : 1,
+          currentOnly: Boolean(args?.currentOnly),
+          project: args?.project,
+          cwd: args?.cwd,
+        })
+        .catch(() => null);
       const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
       return {
         content: [{ type: "text" as const, text: "ok" }],

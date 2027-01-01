@@ -121,6 +121,7 @@ interface ThreadUsageStat {
   cwd: string;
   project: string;
   model: string;
+  effort?: string;
   turns: number;
   inputTokens: number;
   cachedTokens: number;
@@ -138,6 +139,7 @@ interface MonitorThreadItem {
   project: string;
   cwd: string;
   model: string;
+  effort?: string;
   loaded: boolean;
   active: boolean;
   status: string;
@@ -149,8 +151,21 @@ interface MonitorThreadItem {
   updatedAt: number;
 }
 
+interface ProjectOption {
+  key: string;
+  label: string;
+  cwd?: string;
+}
+
 interface MonitorState {
+  currentCwd?: string | null;
+  projectOptions?: ProjectOption[];
   currentProject?: string;
+  activeProject?: string | null;
+  projectScopeSource?: "roots" | "recent" | "cwd" | "ledger" | "none";
+  projects?: string[];
+  connected?: boolean;
+  quota?: QuotaSnapshot | null;
   usage: {
     totals: {
       turns: number;
@@ -376,6 +391,8 @@ const WAIT_PRESETS: DropdownOption[] = [
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
+const elBootOverlay = $<HTMLDivElement>("bootOverlay");
+const elBootHint = $<HTMLDivElement>("bootHint");
 const elPluginVer = $<HTMLSpanElement>("pluginVer");
 const elConnDot = $<HTMLSpanElement>("connDot");
 const elConnText = $<HTMLSpanElement>("connText");
@@ -419,7 +436,11 @@ const elPaneQuotaBars = $<HTMLDivElement>("paneQuotaBars");
 const elPaneFlash = $<HTMLSpanElement>("paneFlash");
 const btnPaneRefresh = $<HTMLButtonElement>("btnPaneRefresh");
 const elPaneErrBanner = $<HTMLDivElement>("paneErrBanner");
+const elPaneMain = $<HTMLDivElement>("panepanel-main");
 const elPaneThreadsSection = $<HTMLElement>("paneThreadsSection");
+const elPaneSplitter = $<HTMLDivElement>("paneSplitter");
+const btnPaneScope = $<HTMLButtonElement>("btnPaneScope");
+const elPaneScopeMenu = $<HTMLDivElement>("paneScopeMenu");
 const btnPaneClearFilter = $<HTMLButtonElement>("btnPaneClearFilter");
 const elPaneThreadsScroll = $<HTMLDivElement>("paneThreadsScroll");
 const elPaneDetailsLabel = $<HTMLSpanElement>("paneDetailsLabel");
@@ -460,10 +481,14 @@ let liveCodexCfg: CodexLiveConfig | null = null;
 let lastQuota: QuotaSnapshot | null = null;
 let lastMonitor: MonitorState | null = null;
 let selectedPaneThreadId: string | null = null;
+let paneProjectFilter: ProjectOption | "__all__" | null = null;
+let paneScopeSeq = 0;
 let ctxTargetThread: MonitorThreadItem | null = null;
 let ctxTargetRowEl: HTMLElement | null = null;
 let ctxDeleteArmed = false;
 let surfaceMode: "global" | "pane" = "global";
+let surfaceInitialized = false;
+let pendingInitialState: PanelState | null = null;
 let activeMainTab = "general";
 let activePaneTab: "main" | "quick" = "main";
 let activeVerbosity: "low" | "medium" | "high" = "medium";
@@ -482,9 +507,19 @@ let configMutationSeq = 0;
 let formEditedSeq = 0;
 let refreshSeq = 0;
 let inFlightRefresh: Promise<void> | null = null;
+let inFlightPanePoll: Promise<void> | null = null;
+let paneAutoTimer: ReturnType<typeof setTimeout> | null = null;
+let lastPanePollAt = 0;
+let lastFullQuotaSyncAt = Date.now();
+let lastPaneThreadsSig = "";
+let lastPaneTurnsSig = "";
+let lastPaneQuotaSig = "";
 let quickSaveSeq = 0;
 let threadTurnsSeq = 0;
-const threadRecentOverrides = new Map<string, TurnMetricRecord[]>();
+const PANE_POLL_ACTIVE_MS = 3_000;
+const PANE_POLL_IDLE_MS = 10_000;
+const PANE_QUOTA_SYNC_MS = 60_000;
+const threadRecentOverrides = new Map<string, { turns: number; updatedAt: number; records: TurnMetricRecord[] }>();
 const flashTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
 
 function showFlash(el: HTMLElement, msg: string, isErr = false) {
@@ -624,13 +659,39 @@ ddSandbox.setOptions(
 
 ddWait.setOptions(WAIT_PRESETS, "120");
 
+let bootDismissed = false;
+const bootSafetyTimer = setTimeout(() => dismissBootOverlay(), 5000);
+
+function setBootHint(msg: string) {
+  if (!bootDismissed) elBootHint.textContent = msg;
+}
+
+function dismissBootOverlay() {
+  if (bootDismissed) return;
+  bootDismissed = true;
+  clearTimeout(bootSafetyTimer);
+  // 防止握手异常或超时兜底时仍停留在 surface-boot 隐藏态
+  if (document.body.classList.contains("surface-boot")) {
+    applySurfaceMode(surfaceMode);
+  }
+  elBootOverlay.classList.add("fade-out");
+  setTimeout(() => {
+    elBootOverlay.classList.add("gone");
+  }, 190);
+}
+
 function applySurfaceMode(mode: "global" | "pane") {
   surfaceMode = mode;
   FlexokiDropdown.closeAll();
+  closeScopeMenu();
+  document.body.classList.remove("surface-boot");
   document.body.classList.toggle("surface-pane", mode === "pane");
   document.body.classList.toggle("surface-global", mode === "global");
   if (mode === "global") {
+    stopPaneAutoRefresh();
     syncMainTabPanels();
+  } else {
+    schedulePaneAutoRefresh();
   }
   if (lastMonitor) {
     renderMonitor(lastMonitor);
@@ -656,8 +717,17 @@ function switchPaneTab(tab: "main" | "quick") {
   activePaneTab = tab;
   FlexokiDropdown.closeAll();
   closeThreadCtxMenu();
+  closeScopeMenu();
   for (const b of paneTabButtons) b.classList.toggle("active", b.dataset.panetab === tab);
   for (const p of paneTabPanels) p.classList.toggle("active", p.id === `panepanel-${tab}`);
+  if (tab === "main") {
+    schedulePaneAutoRefresh();
+    if (Date.now() - lastPanePollAt > 3000) {
+      void pollPaneMonitorSilent();
+    }
+  } else {
+    stopPaneAutoRefresh();
+  }
 }
 
 for (const btn of paneTabButtons) {
@@ -672,7 +742,131 @@ for (const btn of paneTabButtons) {
 btnPaneClearFilter.addEventListener("click", () => {
   selectedPaneThreadId = null;
   syncPaneThreadSelectionUI();
-  if (lastMonitor) renderPaneTurns(lastMonitor);
+  if (lastMonitor) {
+    const norm = normalizePaneMonitorScope(lastMonitor);
+    renderPaneTurns(norm);
+  }
+});
+
+// 侧栏「对话 / 调用详情」可拖动分割条（按内容区百分比保存，换屏缩放不越界，双击恢复默认）
+const PANE_SPLIT_KEY = "hip-agy-codex:pane-split-ratio";
+const PANE_MIN_TOP_PX = 76;
+const PANE_MIN_BOTTOM_PX = 110;
+let paneSplitRatio: number | null = null;
+
+function getPaneSplitMetrics() {
+  const mainStyle = window.getComputedStyle(elPaneMain);
+  const padY = (parseFloat(mainStyle.paddingTop) || 0) + (parseFloat(mainStyle.paddingBottom) || 0);
+  const innerHeight = Math.max(1, elPaneMain.clientHeight - padY);
+  const spStyle = window.getComputedStyle(elPaneSplitter);
+  const splitterTotal =
+    elPaneSplitter.offsetHeight +
+    (parseFloat(spStyle.marginTop) || 0) +
+    (parseFloat(spStyle.marginBottom) || 0);
+  const maxTop = Math.max(PANE_MIN_TOP_PX, innerHeight - splitterTotal - PANE_MIN_BOTTOM_PX);
+  return { innerHeight, maxTop };
+}
+
+function readSavedSplitRatio(): number | null {
+  try {
+    const raw = window.localStorage.getItem(PANE_SPLIT_KEY);
+    if (!raw) return null;
+    const val = Number(raw);
+    return Number.isFinite(val) && val >= 0.06 && val <= 0.9 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedSplitRatio(ratio: number | null) {
+  try {
+    if (ratio === null) window.localStorage.removeItem(PANE_SPLIT_KEY);
+    else window.localStorage.setItem(PANE_SPLIT_KEY, ratio.toFixed(4));
+  } catch {
+    /* 沙盒 iframe 可能禁用 localStorage，忽略即可 */
+  }
+}
+
+function applyPaneSplitRatio(ratio: number | null) {
+  paneSplitRatio = ratio;
+  if (ratio === null) {
+    elPaneThreadsSection.classList.remove("custom-size");
+    elPaneThreadsSection.style.removeProperty("--pane-threads-pct");
+    elPaneSplitter.removeAttribute("aria-valuenow");
+    return;
+  }
+  const clamped = Math.max(0.06, Math.min(0.9, ratio));
+  paneSplitRatio = clamped;
+  elPaneThreadsSection.style.setProperty("--pane-threads-pct", `${(clamped * 100).toFixed(2)}%`);
+  elPaneThreadsSection.classList.add("custom-size");
+  elPaneSplitter.setAttribute("aria-valuenow", String(Math.round(clamped * 100)));
+}
+
+applyPaneSplitRatio(readSavedSplitRatio());
+
+let splitDragState: { pointerId: number; startY: number; startHeight: number; innerHeight: number; maxTop: number } | null = null;
+
+elPaneSplitter.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  FlexokiDropdown.closeAll();
+  closeThreadCtxMenu();
+  const { innerHeight, maxTop } = getPaneSplitMetrics();
+  splitDragState = {
+    pointerId: e.pointerId,
+    startY: e.clientY,
+    startHeight: elPaneThreadsSection.getBoundingClientRect().height,
+    innerHeight,
+    maxTop,
+  };
+  elPaneSplitter.setPointerCapture(e.pointerId);
+  elPaneSplitter.classList.add("dragging");
+  document.body.classList.add("pane-resizing");
+});
+
+elPaneSplitter.addEventListener("pointermove", (e) => {
+  if (!splitDragState || e.pointerId !== splitDragState.pointerId) return;
+  const nextHeight = Math.max(
+    PANE_MIN_TOP_PX,
+    Math.min(splitDragState.maxTop, splitDragState.startHeight + (e.clientY - splitDragState.startY))
+  );
+  applyPaneSplitRatio(nextHeight / splitDragState.innerHeight);
+});
+
+function endPaneSplitDrag(e: PointerEvent) {
+  if (!splitDragState || e.pointerId !== splitDragState.pointerId) return;
+  if (elPaneSplitter.hasPointerCapture(e.pointerId)) {
+    elPaneSplitter.releasePointerCapture(e.pointerId);
+  }
+  splitDragState = null;
+  elPaneSplitter.classList.remove("dragging");
+  document.body.classList.remove("pane-resizing");
+  if (paneSplitRatio !== null) writeSavedSplitRatio(paneSplitRatio);
+}
+
+elPaneSplitter.addEventListener("pointerup", endPaneSplitDrag);
+elPaneSplitter.addEventListener("pointercancel", endPaneSplitDrag);
+
+elPaneSplitter.addEventListener("dblclick", () => {
+  applyPaneSplitRatio(null);
+  writeSavedSplitRatio(null);
+});
+
+elPaneSplitter.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    e.preventDefault();
+    const { innerHeight, maxTop } = getPaneSplitMetrics();
+    const curHeight = elPaneThreadsSection.getBoundingClientRect().height;
+    const step = Math.max(20, Math.round(innerHeight * 0.04));
+    const nextHeight = Math.max(PANE_MIN_TOP_PX, Math.min(maxTop, curHeight + (e.key === "ArrowDown" ? step : -step)));
+    const nextRatio = nextHeight / innerHeight;
+    applyPaneSplitRatio(nextRatio);
+    writeSavedSplitRatio(nextRatio);
+  } else if (e.key === "Enter" || e.key === "Home") {
+    e.preventDefault();
+    applyPaneSplitRatio(null);
+    writeSavedSplitRatio(null);
+  }
 });
 
 for (const btn of tabButtons) {
@@ -699,6 +893,101 @@ function setSegmented(buttons: HTMLButtonElement[], attr: string, value: string)
     btn.classList.toggle("active", btn.dataset[attr] === value);
   }
 }
+
+function closeScopeMenu() {
+  elPaneScopeMenu.classList.remove("open");
+}
+
+function getPaneScopeArgs() {
+  if (paneProjectFilter === "__all__") return { project: "__all__" };
+  if (paneProjectFilter) {
+    return paneProjectFilter.cwd ? { cwd: paneProjectFilter.cwd } : { project: paneProjectFilter.key };
+  }
+  return { currentOnly: true };
+}
+
+function normPathForCompare(p?: string | null): string {
+  const c = (p || "").trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "");
+  return rawPlatform === "Windows" ? c.toLowerCase() : c;
+}
+
+function sameCwd(a?: string | null, b?: string | null): boolean {
+  const na = normPathForCompare(a);
+  const nb = normPathForCompare(b);
+  return Boolean(na && nb && na === nb);
+}
+
+function getMonitorProjectOptions(mon: MonitorState | null | undefined): ProjectOption[] {
+  if (mon?.projectOptions && mon.projectOptions.length > 0) return mon.projectOptions;
+  return (mon?.projects ?? []).map((p) => ({ key: p, label: p }));
+}
+
+function openScopeMenu() {
+  closeThreadCtxMenu();
+  FlexokiDropdown.closeAll();
+  if (elPaneScopeMenu.classList.contains("open")) {
+    closeScopeMenu();
+    return;
+  }
+  const mon = lastMonitor;
+  const projects = getMonitorProjectOptions(mon);
+  const curProj = mon?.currentProject || "";
+  const curOpt = mon?.currentCwd ? projects.find((p) => sameCwd(p.cwd, mon.currentCwd)) : undefined;
+  elPaneScopeMenu.innerHTML = "";
+
+  const addItem = (label: string, val: typeof paneProjectFilter, active: boolean, title?: string) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `ctx-item${active ? " active-scope" : ""}`;
+    btn.setAttribute("role", "menuitem");
+    btn.textContent = label;
+    if (title) btn.title = title;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeScopeMenu();
+      if (!active) {
+        paneScopeSeq++;
+        paneProjectFilter = val;
+        selectedPaneThreadId = null;
+        threadRecentOverrides.clear();
+        void refreshMonitorOnly();
+      }
+    });
+    elPaneScopeMenu.appendChild(btn);
+  };
+
+  if (curProj) {
+    const isCurrentActive =
+      paneProjectFilter === null ||
+      (paneProjectFilter !== "__all__" && Boolean(mon?.currentCwd) && sameCwd(paneProjectFilter.cwd, mon?.currentCwd));
+    addItem(`当前项目 · ${curOpt?.label || curProj}`, null, isCurrentActive, mon?.currentCwd || curProj);
+  }
+  for (const p of projects) {
+    if (curProj) {
+      if (mon?.currentCwd && sameCwd(p.cwd, mon.currentCwd)) continue;
+      if (!mon?.currentCwd && !p.cwd && p.label === curProj) continue;
+    }
+    const isActive = paneProjectFilter !== null && paneProjectFilter !== "__all__" && paneProjectFilter.key === p.key;
+    addItem(p.label, p, isActive, p.cwd || p.label);
+  }
+  const sep = document.createElement("div");
+  sep.className = "ctx-sep";
+  elPaneScopeMenu.appendChild(sep);
+  addItem("全部项目", "__all__", paneProjectFilter === "__all__");
+
+  elPaneScopeMenu.classList.add("open");
+  const btnRect = btnPaneScope.getBoundingClientRect();
+  const menuRect = elPaneScopeMenu.getBoundingClientRect();
+  const x = Math.max(8, Math.min(btnRect.right - menuRect.width, window.innerWidth - menuRect.width - 8));
+  const y = Math.max(8, Math.min(btnRect.bottom + 4, window.innerHeight - menuRect.height - 8));
+  elPaneScopeMenu.style.left = `${x}px`;
+  elPaneScopeMenu.style.top = `${y}px`;
+}
+
+btnPaneScope.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openScopeMenu();
+});
 
 function closeThreadCtxMenu() {
   elCtxMenu.classList.remove("open");
@@ -735,7 +1024,9 @@ function openThreadCtxMenu(t: MonitorThreadItem, clientX: number, clientY: numbe
 }
 
 document.addEventListener("pointerdown", (e) => {
-  if (!elCtxMenu.contains(e.target as Node)) closeThreadCtxMenu();
+  const target = e.target as Node;
+  if (!elCtxMenu.contains(target)) closeThreadCtxMenu();
+  if (!elPaneScopeMenu.contains(target) && !btnPaneScope.contains(target)) closeScopeMenu();
 });
 document.addEventListener("contextmenu", (e) => {
   const target = e.target as HTMLElement | null;
@@ -744,11 +1035,26 @@ document.addEventListener("contextmenu", (e) => {
   }
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeThreadCtxMenu();
+  if (e.key === "Escape") {
+    closeThreadCtxMenu();
+    closeScopeMenu();
+  }
 });
-window.addEventListener("blur", closeThreadCtxMenu);
+window.addEventListener("blur", () => {
+  closeThreadCtxMenu();
+  closeScopeMenu();
+});
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) closeThreadCtxMenu();
+  if (document.hidden) {
+    closeThreadCtxMenu();
+    closeScopeMenu();
+    stopPaneAutoRefresh();
+  } else if (surfaceMode === "pane" && activePaneTab === "main") {
+    schedulePaneAutoRefresh();
+    if (Date.now() - lastPanePollAt > 3000) {
+      void pollPaneMonitorSilent();
+    }
+  }
 });
 elPaneThreadsScroll.addEventListener("scroll", closeThreadCtxMenu);
 elPaneTurnsScroll.addEventListener("scroll", closeThreadCtxMenu);
@@ -857,6 +1163,13 @@ function formatSec(ms: number | null): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+function formatShortEffort(effort?: string | null): string {
+  if (!effort) return "";
+  if (effort === "medium") return "med";
+  if (effort === "persistent") return "24h";
+  return effort;
+}
+
 function buildThreadRow(
   t: MonitorThreadItem,
   opts: { inPane: boolean; selectable?: boolean; selected?: boolean; onSelect?: () => void }
@@ -901,7 +1214,8 @@ function buildThreadRow(
   sub.className = "thread-sub";
   const subParts: string[] = [];
   if (!opts.inPane && t.project && t.title && t.title !== t.project) subParts.push(t.project);
-  if (t.model) subParts.push(t.model);
+  if (t.model) subParts.push(t.effort ? `${t.model} (${t.effort})` : t.model);
+  else if (t.effort) subParts.push(t.effort);
   if (t.turns > 0) subParts.push(`${t.turns}轮`);
   const tokStr = formatTokens(t.totalTokens);
   if (tokStr) subParts.push(tokStr);
@@ -938,9 +1252,18 @@ function syncPaneThreadSelectionUI() {
 
 function renderPaneTurns(mon: MonitorState) {
   const visibleTurns = selectedPaneThreadId
-    ? (threadRecentOverrides.get(selectedPaneThreadId) ?? mon.usage.recent.filter((r) => r.threadId === selectedPaneThreadId))
+    ? (threadRecentOverrides.get(selectedPaneThreadId)?.records ?? mon.usage.recent.filter((r) => r.threadId === selectedPaneThreadId))
     : mon.usage.recent;
   const focusedThread = selectedPaneThreadId ? mon.threads.find((t) => t.threadId === selectedPaneThreadId) : null;
+
+  const turnsSig = JSON.stringify([
+    paneScopeSeq, selectedPaneThreadId, visibleTurns.length, visibleTurns[0],
+    focusedThread
+      ? [focusedThread.turns, focusedThread.totalTokens, focusedThread.cacheRate, focusedThread.avgTokPerSec]
+      : mon.usage.totals,
+  ]);
+  if (turnsSig === lastPaneTurnsSig) return;
+  lastPaneTurnsSig = turnsSig;
 
   elPaneDetailsLabel.textContent = "调用详情";
   btnPaneClearFilter.style.display = focusedThread ? "inline-flex" : "none";
@@ -973,6 +1296,7 @@ function renderPaneTurns(mon: MonitorState) {
   }
   elPaneTurnsSummary.textContent = sumParts.join(" · ");
 
+  const prevTurnsScroll = elPaneTurnsScroll.scrollTop;
   elPaneTurnsScroll.innerHTML = "";
   if (visibleTurns.length === 0) {
     elPaneTurnsScroll.innerHTML = `<div class="m-empty">${focusedThread ? "该会话暂无经本插件记录的调用详情" : "本插件发起 Codex 对话后自动显示调用详情"}</div>`;
@@ -984,6 +1308,7 @@ function renderPaneTurns(mon: MonitorState) {
     for (const r of visibleTurns) {
       const tr = document.createElement("tr");
       tr.title = [
+        r.effort ? `${r.model} (${r.effort})` : r.model,
         `总计 ${formatTokens(r.totalTokens) || "0"}`,
         `输入 ${formatTokens(r.inputTokens) || "0"}`,
         `缓存 ${formatTokens(r.cachedTokens) || "0"}`,
@@ -1005,7 +1330,20 @@ function renderPaneTurns(mon: MonitorState) {
 
       const tdModel = document.createElement("td");
       tdModel.className = "model-cell";
-      tdModel.textContent = r.model;
+      const mWrap = document.createElement("span");
+      mWrap.className = "model-wrap";
+      const mName = document.createElement("span");
+      mName.className = "model-name";
+      mName.textContent = r.model;
+      mWrap.appendChild(mName);
+      const effShort = formatShortEffort(r.effort);
+      if (effShort) {
+        const mEff = document.createElement("span");
+        mEff.className = "effort-tag";
+        mEff.textContent = effShort;
+        mWrap.appendChild(mEff);
+      }
+      tdModel.appendChild(mWrap);
 
       const tdTtft = document.createElement("td");
       tdTtft.className = "num muted col-mid";
@@ -1028,27 +1366,85 @@ function renderPaneTurns(mon: MonitorState) {
     }
     tbl.appendChild(tbody);
     elPaneTurnsScroll.appendChild(tbl);
+    elPaneTurnsScroll.scrollTop = prevTurnsScroll;
   }
 }
 
-function maybeFetchSelectedThreadTurns(mon: MonitorState) {
-  if (!selectedPaneThreadId) return;
-  const target = mon.threads.find((t) => t.threadId === selectedPaneThreadId);
-  if (!target || target.turns <= 0 || threadRecentOverrides.has(selectedPaneThreadId)) return;
-  const localCount = mon.usage.recent.filter((r) => r.threadId === selectedPaneThreadId).length;
-  if (localCount < target.turns) {
-    void fetchThreadTurns(selectedPaneThreadId);
+function normalizePaneMonitorScope(mon: MonitorState): MonitorState {
+  // 首次快开快照未带服务端过滤时，先按当前项目在客户端对齐，避免首帧闪现其他项目会话
+  if (paneProjectFilter === null && mon.activeProject == null) {
+    const target = (mon.currentProject || "").trim();
+    if (!target) {
+      // 尚未识别到当前项目且仍在首次水合时，不把全局对话闪到侧栏，等正式过滤结果返回
+      if (!hasHydratedOnce) {
+        return { ...mon, threads: [], usage: { ...mon.usage, recent: [] } };
+      }
+      return mon;
+    }
+    const key = (s: string) => (rawPlatform === "Windows" ? s.toLowerCase() : s);
+    const matches = (item: { cwd: string; project: string }) =>
+      mon.currentCwd && item.cwd ? sameCwd(item.cwd, mon.currentCwd) : key(item.project) === key(target);
+    const filteredThreads = mon.threads.filter(matches);
+    const filteredRecent = mon.usage.recent.filter(matches);
+    return {
+      ...mon,
+      activeProject: target,
+      threads: filteredThreads,
+      usage: { ...mon.usage, recent: filteredRecent },
+    };
   }
+  return mon;
 }
 
-function renderPaneMonitor(mon: MonitorState) {
+function renderPaneScopeButton(mon: MonitorState) {
+  const options = getMonitorProjectOptions(mon);
+  const active = mon.activeProject || mon.currentProject || "";
+  const showSwitcher = Boolean(active || options.length > 0 || paneProjectFilter !== null);
+  if (!showSwitcher) {
+    btnPaneScope.style.display = "none";
+    return;
+  }
+  const curOpt = mon.currentCwd ? options.find((p) => sameCwd(p.cwd, mon.currentCwd)) : undefined;
+  const label =
+    paneProjectFilter === "__all__"
+      ? "全部项目"
+      : paneProjectFilter?.label || curOpt?.label || mon.activeProject || mon.currentProject || "全部项目";
+  btnPaneScope.innerHTML = "";
+  const sp = document.createElement("span");
+  sp.className = "scope-btn-label";
+  sp.textContent = label;
+  const caret = document.createElement("span");
+  caret.className = "scope-caret";
+  caret.textContent = "▾";
+  btnPaneScope.append(sp, caret);
+  btnPaneScope.style.display = "inline-flex";
+}
+
+function renderPaneMonitor(rawMon: MonitorState) {
+  const mon = normalizePaneMonitorScope(rawMon);
   if (selectedPaneThreadId && !mon.threads.some((t) => t.threadId === selectedPaneThreadId)) {
     selectedPaneThreadId = null;
   }
 
+  const threadsSig = JSON.stringify([
+    paneScopeSeq, mon.currentCwd, mon.currentProject, mon.activeProject, mon.projectOptions, selectedPaneThreadId, hasHydratedOnce,
+    mon.threads.map((t) => ({ ...t, updatedAt: formatRelTime(t.updatedAt) })),
+  ]);
+  if (threadsSig !== lastPaneThreadsSig) {
+    renderPaneThreads(mon);
+    lastPaneThreadsSig = threadsSig;
+  }
+  renderPaneTurns(mon);
+  maybeFetchSelectedThreadTurns(mon);
+  schedulePaneAutoRefresh();
+}
+
+function renderPaneThreads(mon: MonitorState) {
+  renderPaneScopeButton(mon);
+  const prevThreadScroll = elPaneThreadsScroll.scrollTop;
   elPaneThreadsScroll.innerHTML = "";
   if (mon.threads.length > 0) {
-    elPaneThreadsSection.classList.add("show");
+    elPaneThreadsSection.classList.remove("empty-threads");
     for (const t of mon.threads) {
       elPaneThreadsScroll.appendChild(
         buildThreadRow(t, {
@@ -1056,20 +1452,26 @@ function renderPaneMonitor(mon: MonitorState) {
           selectable: true,
           selected: selectedPaneThreadId === t.threadId,
           onSelect: () => {
-            selectedPaneThreadId = selectedPaneThreadId === t.threadId ? null : t.threadId;
+            if (selectedPaneThreadId === t.threadId) return;
+            selectedPaneThreadId = t.threadId;
             syncPaneThreadSelectionUI();
-            renderPaneTurns(mon);
-            maybeFetchSelectedThreadTurns(mon);
+            const latest = normalizePaneMonitorScope(lastMonitor!);
+            renderPaneTurns(latest);
+            maybeFetchSelectedThreadTurns(latest);
           },
         })
       );
     }
+    elPaneThreadsScroll.scrollTop = prevThreadScroll;
   } else {
-    elPaneThreadsSection.classList.remove("show");
+    elPaneThreadsSection.classList.add("empty-threads");
+    const emptyMsg = !hasHydratedOnce
+      ? "同步中..."
+      : paneProjectFilter === "__all__"
+        ? "暂无未归档的 Codex 对话"
+        : "当前项目暂无未归档的 Codex 对话";
+    elPaneThreadsScroll.innerHTML = `<div class="pane-threads-empty">${emptyMsg}</div>`;
   }
-
-  renderPaneTurns(mon);
-  maybeFetchSelectedThreadTurns(mon);
 }
 
 function renderGlobalUsage(mon: MonitorState) {
@@ -1152,11 +1554,13 @@ function renderMonitor(mon: MonitorState | null) {
   closeThreadCtxMenu();
   if (!mon) {
     if (surfaceMode === "pane") {
-      elPaneThreadsSection.classList.remove("show");
+      lastPaneThreadsSig = lastPaneTurnsSig = "";
+      btnPaneScope.style.display = "none";
+      elPaneThreadsSection.classList.add("empty-threads");
+      elPaneThreadsScroll.innerHTML = `<div class="pane-threads-empty">加载中...</div>`;
       elPaneDetailsLabel.textContent = "调用详情";
       elPaneTurnsSummary.textContent = "";
       elPaneTurnsScroll.innerHTML = `<div class="m-empty">发起 Codex 对话后自动记录详情</div>`;
-      elPaneThreadsScroll.innerHTML = "";
     } else {
       elUsageTotalLine.textContent = "暂无调用记录";
       elUsageModelsWrap.innerHTML = `<div class="m-empty">暂无模型消耗记录</div>`;
@@ -1173,17 +1577,18 @@ function renderMonitor(mon: MonitorState | null) {
   }
 }
 
-async function fetchThreadTurns(threadId: string) {
+async function fetchThreadTurns({ threadId, turns, updatedAt }: MonitorThreadItem) {
+  const scopeSeq = paneScopeSeq;
   const seq = ++threadTurnsSeq;
   try {
     const res = await app.callServerTool({
       name: "app_get_monitor",
       arguments: { threadId, limit: 200, recentOnly: true },
     });
-    if (seq !== threadTurnsSeq) return;
+    if (seq !== threadTurnsSeq || scopeSeq !== paneScopeSeq) return;
     const sc = res.structuredContent as { usage?: { recent?: TurnMetricRecord[] } } | undefined;
     if (sc?.usage?.recent) {
-      threadRecentOverrides.set(threadId, sc.usage.recent);
+      threadRecentOverrides.set(threadId, { turns, updatedAt, records: sc.usage.recent });
       if (selectedPaneThreadId === threadId && lastMonitor && surfaceMode === "pane") {
         renderPaneTurns(lastMonitor);
       }
@@ -1193,16 +1598,136 @@ async function fetchThreadTurns(threadId: string) {
   }
 }
 
+function maybeFetchSelectedThreadTurns(mon: MonitorState) {
+  if (!selectedPaneThreadId) return;
+  const target = mon.threads.find((t) => t.threadId === selectedPaneThreadId);
+  if (!target || target.turns <= 0) return;
+  const cached = threadRecentOverrides.get(target.threadId);
+  if (cached && cached.turns === target.turns && cached.updatedAt === target.updatedAt) return;
+  const localCount = mon.usage.recent.filter((r) => r.threadId === target.threadId).length;
+  if (cached || localCount < Math.min(target.turns, 200)) {
+    void fetchThreadTurns(target);
+  }
+}
+
+function stopPaneAutoRefresh() {
+  if (paneAutoTimer !== null) {
+    clearTimeout(paneAutoTimer);
+    paneAutoTimer = null;
+  }
+}
+
+function schedulePaneAutoRefresh() {
+  stopPaneAutoRefresh();
+  if (surfaceMode !== "pane" || activePaneTab !== "main" || document.visibilityState !== "visible") {
+    return;
+  }
+  const interval = lastMonitor && lastMonitor.activeCount > 0 ? PANE_POLL_ACTIVE_MS : PANE_POLL_IDLE_MS;
+  paneAutoTimer = setTimeout(() => {
+    paneAutoTimer = null;
+    void pollPaneMonitorSilent();
+  }, interval);
+}
+
+function isPaneInteractionBusy(): boolean {
+  if (splitDragState !== null) return true;
+  if (elCtxMenu.classList.contains("open") || elPaneScopeMenu.classList.contains("open")) return true;
+  for (const inst of FlexokiDropdown.instances) {
+    // 若用户正打开下拉菜单，延后本轮自动刷新
+    const root = (inst as unknown as { root?: HTMLElement }).root;
+    if (root?.classList.contains("open")) return true;
+  }
+  return false;
+}
+
+async function pollPaneMonitorSilent() {
+  if (surfaceMode !== "pane" || activePaneTab !== "main" || document.visibilityState !== "visible") {
+    stopPaneAutoRefresh();
+    return;
+  }
+  if (inFlightRefresh || inFlightPanePoll || isPaneInteractionBusy()) {
+    schedulePaneAutoRefresh();
+    return;
+  }
+  const now = Date.now();
+  // 连续可见每 60 秒温和同步一次远端额度倒计时，其余全部走纯本地内存与管道（0 外网）
+  if (hasHydratedOnce && now - lastFullQuotaSyncAt >= PANE_QUOTA_SYNC_MS) {
+    lastFullQuotaSyncAt = now;
+    lastPanePollAt = now;
+    await refreshFromServer({ silent: true });
+    schedulePaneAutoRefresh();
+    return;
+  }
+  lastPanePollAt = now;
+  const run = (async () => {
+    try {
+      const scopeSeq = paneScopeSeq;
+      const res = await app.callServerTool({
+        name: "app_get_monitor",
+        arguments: {
+          limit: 200,
+          includeRecent: true,
+          includeQuotaCache: true,
+          ...getPaneScopeArgs(),
+        },
+      });
+      if (scopeSeq !== paneScopeSeq || surfaceMode !== "pane" || activePaneTab !== "main" ||
+          document.visibilityState !== "visible" || isPaneInteractionBusy()) return;
+      const sc = res.structuredContent as unknown as MonitorState | undefined;
+      if (!sc?.usage) return;
+      lastMonitor = sc;
+      renderPaneMonitorQuota(sc);
+      renderPaneMonitor(sc);
+    } catch {
+      /* 静默轮询失败不弹打扰提示 */
+    }
+  })();
+  inFlightPanePoll = run;
+  try {
+    await run;
+  } finally {
+    if (inFlightPanePoll === run) inFlightPanePoll = null;
+    schedulePaneAutoRefresh();
+  }
+}
+
+function renderPaneMonitorQuota({ connected, quota }: MonitorState) {
+  const sig = JSON.stringify([connected, quota?.windows, quota?.quotaGuard, quota?.quotaAlert?.triggered]);
+  if (sig === lastPaneQuotaSig) return;
+  lastPaneQuotaSig = sig;
+  if (quota) {
+    lastQuota = quota;
+    renderPaneQuotaBars(quota);
+  }
+  if (connected === false) {
+    elPaneDot.className = "dot";
+    elPaneStatusText.textContent = "未连接";
+  } else if (quota) {
+    const triggered = Boolean(quota.quotaAlert?.triggered);
+    elPaneDot.className = triggered ? "dot warn" : "dot ok";
+    elPaneStatusText.textContent = triggered ? "低额度" : "在线";
+  } else if (connected === true && elPaneStatusText.textContent === "未连接") {
+    const triggered = Boolean(lastQuota?.quotaAlert?.triggered);
+    elPaneDot.className = triggered ? "dot warn" : "dot ok";
+    elPaneStatusText.textContent = triggered ? "低额度" : "在线";
+  }
+}
+
 async function refreshMonitorOnly() {
   try {
-    threadTurnsSeq += 1;
-    threadRecentOverrides.clear();
+    const scopeSeq = paneScopeSeq;
     const res = await app.callServerTool({
       name: "app_get_monitor",
-      arguments: { limit: 200, includeRecent: surfaceMode === "pane" },
+      arguments: {
+        limit: 200,
+        includeRecent: surfaceMode === "pane",
+        ...(surfaceMode === "pane" ? { includeQuotaCache: true, ...getPaneScopeArgs() } : {}),
+      },
     });
     const sc = res.structuredContent as unknown as MonitorState | undefined;
+    if (scopeSeq !== paneScopeSeq) return;
     if (sc && sc.usage) {
+      if (surfaceMode === "pane") renderPaneMonitorQuota(sc);
       renderMonitor(sc);
     }
   } catch (err) {
@@ -1223,6 +1748,7 @@ async function saveQuickPatch(patch: Partial<CodexControlConfig>) {
     }
     configMutationSeq += 1;
     currentConfig = sc.config;
+    btnSave.disabled = !currentConfig;
     showFlash(elPaneFlash, "已生效");
   } catch {
     if (seq === quickSaveSeq) showFlash(elPaneFlash, "保存失败", true);
@@ -1234,12 +1760,14 @@ async function runThreadAction(action: "close" | "archive" | "delete", threadId?
   const label = action === "close" ? "释放" : action === "archive" ? "归档" : "删除";
   const targetFlash = surfaceMode === "pane" ? elPaneFlash : elUsageFlash;
   try {
+    const scopeSeq = paneScopeSeq;
     const res = await app.callServerTool({
       name: "app_manage_thread",
       arguments: {
         action,
         ...(threadId ? { threadId } : {}),
         includeRecent: surfaceMode === "pane",
+        ...(surfaceMode === "pane" ? getPaneScopeArgs() : {}),
       },
     });
     const sc = res.structuredContent as { ok?: boolean; monitor?: MonitorState; closed?: string[]; error?: string } | undefined;
@@ -1250,6 +1778,7 @@ async function runThreadAction(action: "close" | "archive" | "delete", threadId?
       showFlash(targetFlash, errText.slice(0, 32), true);
       return;
     }
+    if (scopeSeq !== paneScopeSeq) return;
     if (sc.monitor) {
       renderMonitor(sc.monitor);
     } else {
@@ -1521,11 +2050,13 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   currentModels = Array.isArray(state.models) ? state.models : [];
   if (!configStale) {
     currentConfig = state.config;
+    btnSave.disabled = !currentConfig;
   }
   liveCodexCfg = state.codexLiveConfig ?? null;
+  lastPaneQuotaSig = "";
   lastQuota = state.account?.quota ?? null;
 
-  const pluginVer = state.pluginVersion || "0.1.3";
+  const pluginVer = state.pluginVersion || "0.1.4";
   elPluginVer.textContent = pluginVer;
   elPaneVer.textContent = pluginVer;
   if (!btnApplyUpdate.dataset.version) {
@@ -1663,7 +2194,19 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
     renderMonitor(state.monitor ?? null);
   }
 
-  // 首开若是极速快照，立即在后台静默同步最新远端数据，不阻塞首屏打开
+  // 首开若是极速快照，立即在后台静默同步最新远端数据；冷启动无缓存（或主界面环境检测尚未就绪）时保持过渡页直到数据到位
+  const hasWarmContent =
+    !state.hydrating ||
+    Boolean(state.error) ||
+    (surfaceMode === "global"
+      ? Boolean(state.account) && Boolean(state.environment && state.environment.length > 0)
+      : Boolean(state.account) || currentModels.length > 0);
+  if (hasWarmContent) {
+    dismissBootOverlay();
+  } else {
+    setBootHint("正在同步本机 Codex 状态...");
+  }
+
   if (state.hydrating && !hydrateTriggered) {
     hydrateTriggered = true;
     void refreshFromServer({ silent: true });
@@ -1676,7 +2219,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   }
 }
 
-const app = new App({ name: "hip-agy-codex", version: "0.1.3" }, {});
+const app = new App({ name: "hip-agy-codex", version: "0.1.4" }, {});
 
 function inferThemeFromColor(colorStr?: string): "dark" | "light" | null {
   if (!colorStr) return null;
@@ -1720,6 +2263,11 @@ function applyTheme(ctx: ReturnType<App["getHostContext"]>) {
 app.ontoolresult = (result) => {
   const sc = result.structuredContent as unknown as PanelState | undefined;
   if (sc && sc.config) {
+    // 宿主能力尚未握手完毕前先暂存结果，等识别出侧栏/全局身份后再渲染并水合，避免首帧误按全局拉取
+    if (!surfaceInitialized) {
+      pendingInitialState = sc;
+      return;
+    }
     renderState(sc);
     if (!sc.hydrating) setToast("已同步实时配置", "ok");
   }
@@ -1745,15 +2293,21 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
   }
   const run = (async () => {
     try {
-      threadTurnsSeq += 1;
-      threadRecentOverrides.clear();
+      const scopeSeq = paneScopeSeq;
       const res = await app.callServerTool({
         name: "app_get_settings",
-        arguments: { includeRecent: surfaceMode === "pane" },
+        arguments: {
+          includeRecent: surfaceMode === "pane",
+          lightweight: surfaceMode === "pane",
+          ...(surfaceMode === "pane" ? getPaneScopeArgs() : {}),
+        },
       });
       if (myRefreshSeq !== refreshSeq) return;
+      lastPanePollAt = Date.now();
+      lastFullQuotaSyncAt = lastPanePollAt;
       const sc = res.structuredContent as unknown as PanelState | undefined;
       if (sc && sc.config) {
+        if (scopeSeq !== paneScopeSeq) delete sc.monitor;
         const configStale = configMutationSeq !== startSeq;
         const editedDuringRefresh = formEditedSeq !== startEditSeq;
         renderState(sc, { preserveDirtyForm: silent || editedDuringRefresh, configStale });
@@ -1764,8 +2318,20 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
         } else if (!isFormDirty()) {
           setToast("已同步实时配置", "ok");
         }
+      } else {
+        throw new Error("未收到配置");
       }
     } catch (err) {
+      if (myRefreshSeq === refreshSeq && !hasHydratedOnce) {
+        elConnDot.className = "dot err";
+        elConnText.textContent = "异常";
+        elPaneDot.className = "dot err";
+        elPaneStatusText.textContent = "异常";
+        for (const banner of [elErrBanner, elPaneErrBanner]) {
+          banner.textContent = "初始化同步失败，请点击刷新重试";
+          banner.classList.add("show");
+        }
+      }
       if (myRefreshSeq === refreshSeq && !silent) {
         const msg = `刷新失败：${err instanceof Error ? err.message : String(err)}`;
         setToast(msg, "err");
@@ -1773,6 +2339,7 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
         else if (activeMainTab === "usage") showFlash(elUsageFlash, "刷新失败", true);
       }
     } finally {
+      dismissBootOverlay();
       if (!silent) {
         btnRefresh.disabled = false;
         btnPaneRefresh.disabled = false;
@@ -1791,6 +2358,7 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
 }
 
 async function saveSettings() {
+  if (!currentConfig) return;
   btnSave.disabled = true;
   setToast("保存中...");
   try {
@@ -1828,6 +2396,7 @@ async function resetGuardrails() {
     }
     configMutationSeq += 1;
     currentConfig = sc.config;
+    btnSave.disabled = !currentConfig;
     elGuardrailsEnabled.checked = sc.config.guardrailsEnabled;
     elGuardrailsText.value = sc.config.guardrailsText;
     elGuardrailsText.disabled = !sc.config.guardrailsEnabled;
@@ -2060,6 +2629,7 @@ window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
     if (surfaceMode === "global" && activeMainTab !== "usage") {
       e.preventDefault();
+      if (!currentConfig) return;
       void saveSettings();
     }
   }
@@ -2071,13 +2641,31 @@ void (async () => {
     applyTheme(app.getHostContext());
     const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
     const hasConversationSurface = Boolean(caps?.message || caps?.updateModelContext);
+    surfaceInitialized = true;
+    setBootHint("正在同步本机 Codex 状态...");
     applySurfaceMode(hasConversationSurface ? "pane" : "global");
+    const initial = pendingInitialState as PanelState | null;
+    if (initial) {
+      pendingInitialState = null;
+      renderState(initial);
+      if (!initial.hydrating) setToast("已同步实时配置", "ok");
+    }
     setTimeout(() => {
       if (!currentConfig) {
-        void refreshFromServer();
+        void refreshFromServer({ silent: true });
       }
     }, 300);
   } catch (err) {
-    setToast(`连接宿主失败：${err instanceof Error ? err.message : String(err)}`, "err");
+    dismissBootOverlay();
+    const errText = `连接宿主失败：${err instanceof Error ? err.message : String(err)}`;
+    elConnDot.className = "dot err";
+    elConnText.textContent = "异常";
+    elPaneDot.className = "dot err";
+    elPaneStatusText.textContent = "异常";
+    for (const banner of [elErrBanner, elPaneErrBanner]) {
+      banner.textContent = errText;
+      banner.classList.add("show");
+    }
+    setToast(errText, "err");
   }
 })();
