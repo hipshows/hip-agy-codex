@@ -59,8 +59,16 @@ class McpTestClient {
 
 test("MCP server lists unified deduplicated tools, app-only visibility, MCP App UI resource, and hot-reload", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hip-agy-codex-test-"));
+  const fakePluginRoot = path.join(tmpDir, "plugin-root");
+  fs.mkdirSync(path.join(fakePluginRoot, "skills", "hip-agy-codex"), { recursive: true });
+  fs.copyFileSync(path.join(rootDir, "plugin.json"), path.join(fakePluginRoot, "plugin.json"));
+  fs.copyFileSync(
+    path.join(rootDir, "skills", "hip-agy-codex", "SKILL.md"),
+    path.join(fakePluginRoot, "skills", "hip-agy-codex", "SKILL.md")
+  );
   const child = spawn(process.execPath, [serverEntry, `--data-dir=${tmpDir}`], {
     stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, HIP_AGY_CODEX_PLUGIN_ROOT: fakePluginRoot },
   });
   const client = new McpTestClient(child);
 
@@ -73,7 +81,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(init.serverInfo.name, "hip-agy-codex");
     client.notify("notifications/initialized", {});
 
-    // 1. 验证工具列表与可见性隔离（6 个去重模型工具 + 8 个 app-only 工具）
+    // 1. 验证工具列表与可见性隔离（6 个去重模型工具 + 9 个 app-only 工具）
     const toolsRes = await client.request("tools/list", {});
     const tools = toolsRes.tools;
     const byName = new Map(tools.map((t) => [t.name, t]));
@@ -86,6 +94,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
       "app_clear_usage",
       "app_save_settings",
       "app_reset_guardrails",
+      "app_reset_skill",
       "app_check_update",
       "app_apply_update",
     ];
@@ -97,8 +106,10 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(byName.get("review").annotations?.readOnlyHint, true);
     assert.equal(byName.get("settings").annotations?.readOnlyHint, true);
     assert.equal(byName.get("chat").annotations?.readOnlyHint, false);
+    assert.equal(byName.get("control").annotations?.destructiveHint, true);
     assert.equal(byName.get("info").inputSchema.properties.fullReply.type, "boolean");
     assert.ok(byName.get("control").inputSchema.properties.action.enum.includes("close"));
+    assert.ok(byName.get("control").inputSchema.properties.action.enum.includes("delete"));
     for (const name of ["chat", "review", "control", "respond"]) {
       const wait = byName.get(name).inputSchema.properties.waitSeconds;
       assert.equal(wait.minimum, 0);
@@ -137,12 +148,14 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.ok(!html.includes('btnToggleMode') && !html.includes('subtab-btn') && !html.includes('btnPaneReleaseAll') && !html.includes('configPathText') && !html.includes('tabLockBadge') && !html.includes("点选即生效") && !html.includes("点选即热生效"));
     assert.ok(html.includes(">详细<") && !html.includes(">详尽<") && html.includes("调用详情"));
     assert.ok(html.includes('data-verbosity="low"') && html.includes('data-verbosity="medium"') && html.includes('data-verbosity="high"'));
+    assert.ok(html.includes('data-closeaction="keep"') && html.includes('data-closeaction="archive"') && html.includes('data-closeaction="delete"'));
+    assert.ok(html.includes('id="skillText"') && html.includes('id="btnResetSkill"') && html.includes('id="deleteCloseWarn"') && html.includes("btn-clear-usage"));
     assert.ok(html.includes('data-pct="5"') && html.includes('data-pct="10"') && html.includes('data-pct="20"'));
     assert.ok(!html.includes('data-pct="15"'), "Legacy 15% preset should be removed");
     assert.ok(html.includes("autoUpdateEnabled") && html.includes("btnCheckUpdate") && html.includes("btnApplyUpdate"));
     assert.ok(html.length < 10 * 1024 * 1024, "UI HTML exceeds 10 MiB limit");
 
-    // 3. 验证开源默认配置（低额度 10%、追加提示词默认关闭、autoUpdate=false、使用默认模板时不重复下发 defaultGuardrails）
+    // 3. 验证默认配置（低额度提醒默认开启 5%、追加提示词默认关闭、autoUpdate=false）
     const initCfgRes = await client.request("tools/call", {
       name: "info",
       arguments: { action: "config" },
@@ -150,12 +163,14 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     const initCfg = JSON.parse(initCfgRes.content[0].text);
     assert.equal(initCfg.config.guardrailsEnabled, false);
     assert.equal(initCfg.config.verbosity, "medium");
-    assert.equal(initCfg.config.quota5hMinRemainingPercent, 10);
-    assert.equal(initCfg.config.quotaWeeklyMinRemainingPercent, 10);
+    assert.equal(initCfg.config.closeThreadAction, "keep");
+    assert.equal(initCfg.config.quotaGuardEnabled, true);
+    assert.equal(initCfg.config.quota5hMinRemainingPercent, 5);
+    assert.equal(initCfg.config.quotaWeeklyMinRemainingPercent, 5);
     assert.equal(initCfg.config.autoUpdate, false);
     assert.equal(initCfg.usingDefaultGuardrails, true);
     assert.equal(initCfg.defaultGuardrails, undefined);
-    assert.ok(initCfg.config.guardrailsText.includes("Delete and reshape before adding"));
+    assert.ok(initCfg.config.guardrailsText.includes("避免过度防御"));
 
     // 4. 验证主 Agent 通过 control(config_set / reset_guardrails) 热读写配置与提示词
     const agentSetRes = await client.request("tools/call", {
@@ -166,6 +181,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
           model: "gpt-6.3-astra",
           effort: "high",
           verbosity: "low",
+          closeThreadAction: "archive",
           autoUpdate: true,
           quotaGuardEnabled: true,
           quota5hMinRemainingPercent: 5,
@@ -178,6 +194,7 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(agentSet.ok, true);
     assert.equal(agentSet.config.model, "gpt-6.3-astra");
     assert.equal(agentSet.config.verbosity, "low");
+    assert.equal(agentSet.config.closeThreadAction, "archive");
     assert.equal(agentSet.config.autoUpdate, true);
     assert.equal(agentSet.config.quota5hMinRemainingPercent, 5);
     assert.equal(agentSet.config.quotaWeeklyMinRemainingPercent, 20);
@@ -189,9 +206,9 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     });
     const agentReset = JSON.parse(agentResetRes.content[0].text);
     assert.equal(agentReset.ok, true);
-    assert.ok(agentReset.config.guardrailsText.includes("Delete and reshape before adding"));
+    assert.ok(agentReset.config.guardrailsText.includes("避免过度防御"));
 
-    // 5. 验证面板 app_save_settings 与 app_reset_guardrails 热生效
+    // 5. 验证面板 app_save_settings、app_reset_guardrails 与 SKILL.md 读写/重置热生效
     const saveRes = await client.request("tools/call", {
       name: "app_save_settings",
       arguments: {
@@ -205,11 +222,17 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
         quotaGuardMode: "warn",
         quota5hMinRemainingPercent: 10,
         quotaWeeklyMinRemainingPercent: 20,
+        closeThreadAction: "delete",
         autoUpdate: false,
         guardrailsText: "CUSTOM_RULE_123",
+        skillText: "---\nname: hip-agy-codex\ndescription: custom\n---\n\n# 自定义手册\n",
       },
     });
     assert.equal(saveRes.structuredContent.ok, true);
+    assert.ok(saveRes.structuredContent.skillText.includes("# 自定义手册"));
+    assert.ok(
+      fs.readFileSync(path.join(fakePluginRoot, "skills", "hip-agy-codex", "SKILL.md"), "utf8").includes("# 自定义手册")
+    );
 
     const cfgRes = await client.request("tools/call", {
       name: "info",
@@ -219,16 +242,27 @@ test("MCP server lists unified deduplicated tools, app-only visibility, MCP App 
     assert.equal(parsed.config.model, "gpt-6.2-sol");
     assert.equal(parsed.config.effort, "medium");
     assert.equal(parsed.config.serviceTier, "priority");
+    assert.equal(parsed.config.closeThreadAction, "delete");
     assert.equal(parsed.config.autoUpdate, false);
     assert.equal(parsed.config.guardrailsText, "CUSTOM_RULE_123");
     assert.equal(parsed.usingDefaultGuardrails, false);
-    assert.ok(parsed.defaultGuardrails.includes("Delete and reshape before adding"));
+    assert.ok(parsed.defaultGuardrails.includes("避免过度防御"));
 
     const resetRes = await client.request("tools/call", {
       name: "app_reset_guardrails",
       arguments: {},
     });
-    assert.ok(resetRes.structuredContent.config.guardrailsText.includes("Delete and reshape before adding"));
+    assert.ok(resetRes.structuredContent.config.guardrailsText.includes("避免过度防御"));
+
+    const resetSkillRes = await client.request("tools/call", {
+      name: "app_reset_skill",
+      arguments: {},
+    });
+    assert.equal(resetSkillRes.structuredContent.ok, true);
+    assert.ok(resetSkillRes.structuredContent.skillText.includes("Terra") && resetSkillRes.structuredContent.skillText.includes("Luna"));
+    assert.ok(
+      fs.readFileSync(path.join(fakePluginRoot, "skills", "hip-agy-codex", "SKILL.md"), "utf8").includes("control(wait)")
+    );
   } finally {
     client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -359,6 +393,23 @@ test("auto-updater enforces SHA-256, path allowlist, anti-downgrade gate, deferr
     });
     assert.equal(downgradeRes.ok, false);
     assert.match(downgradeRes.error || "", /阻止降级/);
+
+    // 2.5 自定义 SKILL.md 在更新时保留不被覆盖
+    const customSkillDataDir = path.join(tmpDir, "custom-skill-data");
+    fs.mkdirSync(customSkillDataDir, { recursive: true });
+    fs.writeFileSync(path.join(customSkillDataDir, "config.json"), JSON.stringify({ skillCustomized: true }), "utf8");
+    const installedSkillPath = path.join(fakePluginRoot, "skills", "hip-agy-codex", "SKILL.md");
+    fs.writeFileSync(installedSkillPath, "# MY_CUSTOM_SKILL\n", "utf8");
+    const keepSkillRes = await upd.applyUpdate({
+      pluginRoot: fakePluginRoot,
+      dataDir: customSkillDataDir,
+      bundleBuffer: gzBuf,
+      force: true,
+      scheduleReload: false,
+    });
+    assert.equal(keepSkillRes.ok, true, keepSkillRes.error);
+    assert.ok(!keepSkillRes.updatedFiles.includes("skills/hip-agy-codex/SKILL.md"));
+    assert.equal(fs.readFileSync(installedSkillPath, "utf8"), "# MY_CUSTOM_SKILL\n");
 
     // 3. 本地开发仓库保护：isAuto=true 命中 .git + src 时必须跳过
     const devSkipRes = await upd.applyUpdate({
@@ -1449,5 +1500,141 @@ test("bridge service regression checks", async (t) => {
     });
     assert.throws(() => ledger.clear(), /busy/);
     assert.equal(ledger.summarize().totals.turns, 1);
+  });
+
+  await t.test("SKILL.md matches DEFAULT_SKILL_MD, legacy guardrails migrate to concise Chinese, and control(delete) unlocks before deleting while chat preserves multi-turn context", async () => {
+    const cfgMod = await import(pathToFileURL(path.join(tmpDir, "config.mjs")).href);
+    const repoSkill = fs
+      .readFileSync(path.join(rootDir, "skills", "hip-agy-codex", "SKILL.md"), "utf8")
+      .replace(/\r\n/g, "\n");
+    assert.equal(repoSkill, cfgMod.DEFAULT_SKILL_MD);
+
+    // 旧版英文默认护栏平滑迁移至精简中文，用户自定义文本不被覆盖
+    const migDir = path.join(tmpDir, "cfg-migrate");
+    fs.mkdirSync(migDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(migDir, "config.json"),
+      JSON.stringify({
+        guardrailsEnabled: false,
+        guardrailsText: [
+          "Override default habits where they conflict with the rules below:",
+          "1. Trace first, challenge bad premises: inspect the full call path and data flow before editing. If a local fix conflicts with the overall architecture or a premise is wrong, stop and report the root cause instead of patching symptoms.",
+          "2. Delete and reshape before adding: if performance or clarity can be improved by deleting code, simplifying control flow, or fixing data layout, never add cache layers, state-machine patches, wrapper layers, or speculative abstractions.",
+          "3. No unrequested defense or compat: trust existing invariants and caller contracts. Unless explicitly asked, do not add legacy-data compatibility, fallback/retry/concurrency guards, or defensive checks for impossible states.",
+          "4. No overfitting, no \"keep going\" extras: fix the general mechanism, not a single special case. Deliver strictly what was asked—do not expand scope or add unsolicited work.",
+          "5. Fact-only handoff: report only commands actually run, files changed, and any unverified assumptions.",
+        ].join("\n"),
+      }),
+      "utf8"
+    );
+    const migStore = new ConfigStore(migDir);
+    assert.equal(migStore.load().guardrailsText, cfgMod.DEFAULT_GUARDRAILS);
+    assert.equal(migStore.load().quotaGuardEnabled, true);
+    assert.equal(migStore.load().quota5hMinRemainingPercent, 5);
+    assert.equal(migStore.load().quotaWeeklyMinRemainingPercent, 5);
+
+    migStore.save({ guardrailsText: "保留自定义提示词" });
+    assert.equal(migStore.load().guardrailsText, "保留自定义提示词");
+
+    // 单轮 chat 完成后保持热加载，便于多轮复用上下文；由主模型显式调用 control(delete) 先解锁再删除
+    const svc = new CodexBridgeService(new ConfigStore(path.join(tmpDir, "ctrl-del")));
+    const calls = [];
+    svc.client.isRunning = () => true;
+    svc.rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "thread/start") return { thread: { id: "t-multi", cwd: rootDir }, model: "gpt-6.3-astra" };
+      if (method === "turn/start") {
+        setTimeout(() => {
+          svc.state.handleNotification("turn/started", { threadId: "t-multi", turn: { id: "turn-m1" } });
+          svc.state.handleNotification("item/agentMessage/delta", { threadId: "t-multi", itemId: "m1", delta: "r1" });
+          svc.state.handleNotification("turn/completed", { threadId: "t-multi", turn: { id: "turn-m1", status: "completed" } });
+        }, 5);
+        return { turn: { id: "turn-m1" } };
+      }
+      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
+      if (method === "thread/delete") return { ok: true };
+      return {};
+    };
+
+    const r1 = await svc.chat({ prompt: "turn 1", waitSeconds: 5 });
+    assert.equal(r1.status, "completed");
+    assert.equal(r1.reply, "r1");
+    assert.equal(svc.state.get("t-multi").loaded, true);
+    assert.ok(!calls.some(([m]) => m === "thread/unsubscribe" || m === "thread/archive" || m === "thread/delete"));
+
+    // 主模型确认用完后调用 control(action="delete")：应先 unsubscribe 再 delete 并移除跟踪
+    const delRes = await svc.control({ action: "delete", threadId: "t-multi" });
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.deleted, true);
+    assert.equal(svc.state.get("t-multi"), undefined);
+    const methods = calls.map(([m]) => m);
+    assert.ok(methods.indexOf("thread/unsubscribe") >= 0);
+    assert.ok(methods.indexOf("thread/delete") > methods.indexOf("thread/unsubscribe"));
+
+    // 验证 control(close) 严格按面板 closeThreadAction 执行（keep/archive/delete），而面板手动 manageThread(close) 始终仅解锁不删除
+    const closeStore = new ConfigStore(path.join(tmpDir, "close-policy"));
+    const svcClose = new CodexBridgeService(closeStore);
+    const closeCalls = [];
+    svcClose.client.isRunning = () => true;
+    svcClose.rpc = async (method, params) => {
+      closeCalls.push([method, params]);
+      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
+      return { ok: true };
+    };
+
+    // 1) 面板设为 archive：主模型调 control(close) 应先解锁再归档
+    closeStore.save({ closeThreadAction: "archive" });
+    svcClose.state.getOrCreate("t-arch", { loaded: true, cwd: rootDir });
+    const archClose = await svcClose.control({ action: "close", threadId: "t-arch" });
+    assert.equal(archClose.closeAction, "archive");
+    assert.deepEqual(archClose.archived, ["t-arch"]);
+    assert.equal(svcClose.state.get("t-arch"), undefined);
+    assert.ok(closeCalls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "t-arch"));
+    assert.ok(closeCalls.some(([m, p]) => m === "thread/archive" && p.threadId === "t-arch"));
+
+    // 2) 面板设为 delete：主模型调 control(close) 应先解锁再删除
+    closeCalls.length = 0;
+    closeStore.save({ closeThreadAction: "delete" });
+    svcClose.state.getOrCreate("t-del", { loaded: true, cwd: rootDir });
+    const delClose = await svcClose.control({ action: "close", threadId: "t-del" });
+    assert.equal(delClose.closeAction, "delete");
+    assert.deepEqual(delClose.deleted, ["t-del"]);
+    assert.equal(svcClose.state.get("t-del"), undefined);
+    assert.ok(closeCalls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "t-del"));
+    assert.ok(closeCalls.some(([m, p]) => m === "thread/delete" && p.threadId === "t-del"));
+
+    // 3) 即使面板设为 delete，用户在面板右键手动 manageThread(close) 也只做纯解锁，绝不误删
+    closeCalls.length = 0;
+    svcClose.state.getOrCreate("t-manual", { loaded: true, cwd: rootDir });
+    const manualClose = await svcClose.manageThread({ action: "close", threadId: "t-manual" });
+    assert.equal(manualClose.closeAction, "keep");
+    assert.equal(svcClose.state.get("t-manual").loaded, false);
+    assert.ok(closeCalls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "t-manual"));
+    assert.ok(!closeCalls.some(([m]) => m === "thread/delete" || m === "thread/archive"));
+
+    // 4) 禁止 delete/archive 模式下无目标调用 control(close) 误删全量会话
+    await assert.rejects(
+      () => svcClose.control({ action: "close" }),
+      /必须显式提供 threadId 或 threadIds/
+    );
+    closeStore.save({ closeThreadAction: "archive" });
+    await assert.rejects(
+      () => svcClose.control({ action: "close" }),
+      /必须显式提供 threadId 或 threadIds/
+    );
+
+    // 5) 解锁遇到真实 RPC 超时异常时，必须中止后续 delete/archive 并抛错
+    closeCalls.length = 0;
+    closeStore.save({ closeThreadAction: "delete" });
+    svcClose.state.getOrCreate("t-unsub-err", { loaded: true, cwd: rootDir });
+    svcClose.rpc = async (method, params) => {
+      closeCalls.push([method, params]);
+      if (method === "thread/unsubscribe") throw new Error("RPC timeout");
+      return { ok: true };
+    };
+    await assert.rejects(() => svcClose.control({ action: "close", threadId: "t-unsub-err" }), /RPC timeout/);
+    assert.ok(!closeCalls.some(([m]) => m === "thread/delete"));
+    await assert.rejects(() => svcClose.control({ action: "delete", threadId: "t-unsub-err" }), /RPC timeout/);
+    assert.ok(!closeCalls.some(([m]) => m === "thread/delete"));
   });
 });

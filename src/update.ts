@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
-export const DEFAULT_PLUGIN_VERSION = "0.1.5";
+export const DEFAULT_PLUGIN_VERSION = "0.1.6";
 export const DEFAULT_GITHUB_REPO = "hipshows/hip-agy-codex";
 export const BUNDLE_ASSET_NAME = "hip-agy-codex.bundle.json.gz";
 export const MANIFEST_ASSET_NAME = "release-manifest.json";
@@ -748,11 +748,28 @@ async function applyUpdateImpl(opts?: {
           };
     }
 
+    // 若用户在面板保存过自定义 SKILL.md，升级时保留本地自定义文件（仍完整校验更新包整包与逐文件 SHA-256）
+    const preserveCustomSkill = (() => {
+      if (!opts?.dataDir) return false;
+      const skillTarget = path.resolve(meta.pluginRoot, "skills/hip-agy-codex/SKILL.md");
+      if (!fs.existsSync(skillTarget)) return false;
+      try {
+        const cfgPath = path.join(opts.dataDir, "config.json");
+        if (!fs.existsSync(cfgPath)) return false;
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { skillCustomized?: unknown };
+        return parsed.skillCustomized === true;
+      } catch {
+        return false;
+      }
+    })();
+
     // 排序写入：普通文件优先，宿主监听的 mcp_config.json / plugin.json 压轴落盘
-    const orderedKeys = Array.from(decodedFiles.keys()).sort((a, b) => {
-      const rank = (k: string) => (k === "plugin.json" ? 2 : DEFERRED_TRIGGER_FILES.has(k) ? 1 : 0);
-      return rank(a) - rank(b);
-    });
+    const orderedKeys = Array.from(decodedFiles.keys())
+      .filter((k) => !(preserveCustomSkill && k === "skills/hip-agy-codex/SKILL.md"))
+      .sort((a, b) => {
+        const rank = (k: string) => (k === "plugin.json" ? 2 : DEFERRED_TRIGGER_FILES.has(k) ? 1 : 0);
+        return rank(a) - rank(b);
+      });
 
     // 写入前备份旧文件，若中途失败自动回滚
     const backups = new Map<string, Buffer | null>();

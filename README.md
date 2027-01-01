@@ -118,7 +118,7 @@ irm https://raw.githubusercontent.com/hipshows/hip-agy-codex/main/scripts/instal
 | `info` | 查可用模型 `models`、5h/周额度 `quota`、`account`、历史会话 `threads`、读对话 `read`、热配置 `config`。 |
 | `chat` | 新建会话、按 `threadId` 续聊（保留原 `cwd`）、或按 `forkFrom` 分叉会话。 |
 | `review` | 原生只读代码评审（`uncommitted` / `baseBranch` / `commit` / `custom`，支持指定 `model` 与 `effort`）。 |
-| `control` | 会话控制（`status` / `wait` / `steer` / `interrupt` / `compact` / `revert` / `close` / `archive`）及热改配置（`config_set` / `reset_guardrails`）。 |
+| `control` | 会话控制（`status` / `wait` / `steer` / `interrupt` / `compact` / `revert` / `close` / `archive` / `delete`）及热改配置（`config_set` / `reset_guardrails`）。 |
 | `respond` | 响应待审批请求（须显式传 `decision`）或回复反问。 |
 | `settings` | 打开 **hip-agy-codex** 可视化设置与监控面板。 |
 
@@ -127,8 +127,8 @@ irm https://raw.githubusercontent.com/hipshows/hip-agy-codex/main/scripts/instal
 提供**左侧系统主面板**（4 个分类）与**聊天框右侧监控栏**（2 个 Tab），均自动适配深浅色：
 
 - **常规**：5h / 周额度条与重置倒计时、默认跟随本机 `config.toml` 的模型/思考深度/回复长度/响应速度，以及 4 项环境检测、SHA-256 校验一键更新与可选静默自动更新（默认关闭）。
-- **权限与保护**：自动审批 / 手动审批、沙盒模式、低额度提醒（快捷档 `5% / 10% / 20%`，默认关闭，绝不半路硬断任务）。
-- **提示词**：可编辑的 Codex 追加提示词（默认关闭以保持原版行为，内置 5 条防过度防御/防过拟合规则可一键开启，保存后同线程下一轮通过 `thread/inject_items` 热生效）与长任务回报间隔。
+- **权限与保护**：自动审批 / 手动审批、沙盒模式、低额度提醒（默认开启 `5%`，快捷档 `5% / 10% / 20%`，按账号实际额度窗口显示，绝不半路硬断任务）与会话控制（结束对话处理 `保留 / 归档 / 删除`、长任务回报间隔）。
+- **提示词**：对称双编辑区——上方在线查看、修改与重置插件 `SKILL.md`（自动在升级时保留用户自定义版本），下方为可编辑的 Codex 追加提示词（默认关闭，内置 2 条精简中文防过拟合/防过度防御规则，保存后同线程下一轮通过 `thread/inject_items` 热生效）。
 - **用量统计**：支持按今日 / 近 7 天 / 近 30 天 / 全部筛选及一键清空本地统计；展示核心总览、按「模型 + 思考深度」拆分用量与本插件最近会话（支持复制 ID、右键释放锁/归档/删除）。
 - **聊天侧栏（实时监控 / 模型设置）**：顶部细额度条，上半部展示当前项目本插件对话与占用状态（可拖动分割条、悬停详情浮卡与一键复制 ID），下半部展示逐轮调用详情（含单轮耗时、渐进 7 列响应与左键展开固定卡片），模型设置点选即时热生效。
 

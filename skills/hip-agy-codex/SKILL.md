@@ -1,24 +1,19 @@
 ---
 name: hip-agy-codex
-description: Control local Codex/GPT via app-server MCP (chat, review, models, quota, threads, config). Use when asked to use Codex, ChatGPT, GPT, Astra, or Sol.
+description: 通过本机 MCP 调用 Codex/GPT（Codex、ChatGPT、GPT、Astra、Sol、Terra、Luna）。
 ---
 
 # hip-agy-codex
 
-Use `hip-agy-codex_mcp` tools directly (never shell out to `codex exec`):
+直接调 `hip-agy-codex_mcp`（勿用终端 `codex exec`）：
+- `info`：`models|quota|account|threads|read|config`
+- `chat`：新建 / `threadId` 续聊 / `forkFrom` 分叉
+- `review`：只读评审（`uncommitted|baseBranch|commit|custom`）
+- `control`：`status|wait|steer|interrupt|compact|revert|close|archive|delete|config_set|reset_guardrails`
+- `respond`：审批（须传 `decision`）或回复反问
+- `settings`：打开面板
 
-- `info`: `models` | `quota` | `account` | `threads` | `read` | `config`
-- `chat`: start / resume (`threadId`) / fork (`forkFrom`); unset fields inherit hot defaults
-- `review`: read-only review (`uncommitted` | `baseBranch` | `commit` | `custom`), supports `model`/`effort`
-- `control`: `status` | `wait` | `steer` | `interrupt` | `compact` | `revert` | `close` | `archive` | `config_set` | `reset_guardrails`
-- `respond`: approve/decline pending request (explicit `decision`) or answer user input
-- `settings`: open visual settings panel
-
-## Rules
-
-1. Call `info(models)` before picking models; never hardcode slugs or efforts.
-2. Match effort to task (`low`/`medium` routine; `high`+ complex only). Avoid `persistent` unless asked.
-3. Pass clear goal, call-path context, file paths, exact errors, non-goals, and acceptance checks.
-4. Keep `waitSeconds` and `defaultWaitSeconds` within 0–150 seconds (<=150s per call). Use `0` for async start. Repeat `control(action="wait")` as needed. Codex keeps running in the background without a total time limit.
-5. On `quotaAlert`, decide whether to downgrade effort/model, take over locally, or pause; always verify Codex diffs/claims against source.
-6. Release idle locks with `control(action="close")` when a task is fully done (not mid-loop) so Codex Desktop can resume.
+说明：
+1. 模型/深度/审批/沙盒/等待等默认继承面板与本机配置，无需重复传参；需按轮指定或切换模型/深度时，先调 `info(models)` 确认有效 ID 与 `efforts` 后传入。
+2. 返回 `inProgress` 表示后台仍在运行，可继续 `control(wait)` 等待；若长时间无进展或卡住，用 `control(steer/interrupt)` 干预或中断。
+3. 对话不再使用时调用 `control(close)` 释放收尾。

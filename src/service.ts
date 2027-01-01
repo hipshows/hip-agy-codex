@@ -7,6 +7,8 @@ import {
   clampWaitSeconds,
   ConfigStore,
   DEFAULT_GUARDRAILS,
+  DEFAULT_SKILL_MD,
+  readSkillMarkdown,
   toSandboxPolicy,
   type ApprovalPolicy,
   type ApprovalsReviewer,
@@ -952,7 +954,7 @@ export class CodexBridgeService {
     if (guardrailsHotReloaded) {
       summary.guardrailsHotReloaded = true;
     }
-    const postAlert = this.getCachedQuotaAlert(cfg);
+    const postAlert = this.getCachedQuotaAlert(this.configStore.load());
     if (postAlert) {
       summary.quotaAlert = postAlert;
     }
@@ -1095,7 +1097,7 @@ export class CodexBridgeService {
 
     await this.state.waitFor([revThreadId], "all", waitSeconds);
     const summary = this.state.buildSummary(revThreadId);
-    const postAlert = this.getCachedQuotaAlert(cfg);
+    const postAlert = this.getCachedQuotaAlert(this.configStore.load());
     if (postAlert) {
       summary.quotaAlert = postAlert;
     }
@@ -1112,6 +1114,7 @@ export class CodexBridgeService {
       | "revert"
       | "close"
       | "archive"
+      | "delete"
       | "config_set"
       | "reset_guardrails";
     threadId?: string;
@@ -1179,7 +1182,7 @@ export class CodexBridgeService {
       }
       const waitSeconds = clampWaitSeconds(opts.waitSeconds, cfg.defaultWaitSeconds);
       const settled = await this.state.waitFor(ids, opts.waitMode ?? "all", waitSeconds);
-      const alert = this.getCachedQuotaAlert(cfg);
+      const alert = this.getCachedQuotaAlert(this.configStore.load());
       return {
         settled,
         threads: ids.map((id) => this.state.buildSummary(id)),
@@ -1188,7 +1191,11 @@ export class CodexBridgeService {
     }
 
     if (opts.action === "close") {
-      return this.closeThreads({ threadId: opts.threadId, threadIds: opts.threadIds });
+      return this.closeThreads({
+        threadId: opts.threadId,
+        threadIds: opts.threadIds,
+        applyConfiguredAction: true,
+      });
     }
 
     const threadId = opts.threadId?.trim();
@@ -1287,13 +1294,28 @@ export class CodexBridgeService {
       return this.manageThread({ action: "archive", threadId });
     }
 
+    if (opts.action === "delete") {
+      return this.manageThread({ action: "delete", threadId });
+    }
+
     throw new Error(`不支持的控制动作: ${String(opts.action)}`);
   }
 
-  async closeThreads(opts?: { threadId?: string; threadIds?: string[] }): Promise<Record<string, unknown>> {
+  async closeThreads(opts?: {
+    threadId?: string;
+    threadIds?: string[];
+    applyConfiguredAction?: boolean;
+  }): Promise<Record<string, unknown>> {
     const explicitSingle = opts?.threadId?.trim() || "";
     const explicitList = (opts?.threadIds ?? []).map((id) => id.trim()).filter(Boolean);
     const hasExplicitTarget = Boolean(explicitSingle || explicitList.length > 0);
+    const configuredAction = opts?.applyConfiguredAction ? this.configStore.load().closeThreadAction : "keep";
+
+    if (!hasExplicitTarget && (configuredAction === "archive" || configuredAction === "delete")) {
+      throw new Error(
+        `当前结束对话处理方式为「${configuredAction === "delete" ? "删除" : "归档"}」，调用 control(close) 必须显式提供 threadId 或 threadIds，禁止无目标批量操作`
+      );
+    }
 
     let targets: string[];
     if (explicitSingle) {
@@ -1317,6 +1339,8 @@ export class CodexBridgeService {
     }
 
     const closed: string[] = [];
+    const archived: string[] = [];
+    const deleted: string[] = [];
     const skippedActive: string[] = [];
     const statuses: Record<string, string> = {};
 
@@ -1330,13 +1354,50 @@ export class CodexBridgeService {
           skippedActive.push(id);
           return;
         }
+        // 任何结束策略均先释放会话锁；真实 RPC 异常（非未加载）时中止后续归档或删除
         if (this.client.isRunning()) {
-          const res = await this.rpc<{ status?: string }>("thread/unsubscribe", { threadId: id });
-          statuses[id] = asStr(res.status) || "unsubscribed";
-        } else {
+          if (configuredAction === "keep") {
+            const res = await this.rpc<{ status?: string }>("thread/unsubscribe", { threadId: id });
+            statuses[id] = asStr(res.status) || "unsubscribed";
+          } else {
+            try {
+              await this.rpc("thread/unsubscribe", { threadId: id });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (!/not[\s_-]*loaded|not[\s_-]*found|no[\s_-]*such/i.test(msg)) {
+                throw err;
+              }
+            }
+          }
+        } else if (configuredAction === "keep") {
           statuses[id] = "notLoaded";
         }
         this.state.markUnloaded(id);
+
+        if (configuredAction === "archive") {
+          await this.rpc("thread/archive", { threadId: id });
+          this.state.remove(id);
+          if (this.cachedRemoteThreads) {
+            this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== id);
+          }
+          statuses[id] = "archived";
+          archived.push(id);
+          closed.push(id);
+          return;
+        }
+
+        if (configuredAction === "delete") {
+          await this.rpc("thread/delete", { threadId: id });
+          this.state.remove(id);
+          if (this.cachedRemoteThreads) {
+            this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== id);
+          }
+          statuses[id] = "deleted";
+          deleted.push(id);
+          closed.push(id);
+          return;
+        }
+
         closed.push(id);
       });
     }
@@ -1344,9 +1405,12 @@ export class CodexBridgeService {
     return {
       ok: true,
       action: "close",
+      closeAction: configuredAction,
       closed,
+      ...(archived.length > 0 ? { archived } : {}),
+      ...(deleted.length > 0 ? { deleted } : {}),
       ...(skippedActive.length > 0 ? { skippedActive } : {}),
-      statuses,
+      ...(hasExplicitTarget || closed.length > 0 ? { statuses } : { statuses }),
     };
   }
 
@@ -1356,7 +1420,11 @@ export class CodexBridgeService {
     threadIds?: string[];
   }): Promise<Record<string, unknown>> {
     if (opts.action === "close") {
-      return this.closeThreads({ threadId: opts.threadId, threadIds: opts.threadIds });
+      return this.closeThreads({
+        threadId: opts.threadId,
+        threadIds: opts.threadIds,
+        applyConfiguredAction: false,
+      });
     }
     const threadId = opts.threadId?.trim();
     if (!threadId) throw new Error(`action='${opts.action}' 需要提供 threadId`);
@@ -1381,8 +1449,12 @@ export class CodexBridgeService {
           try {
             await this.rpc("thread/unsubscribe", { threadId });
             this.state.markUnloaded(threadId);
-          } catch {
-            /* 线程本就未加载时继续尝试删除 */
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!/not[\s_-]*loaded|not[\s_-]*found|no[\s_-]*such/i.test(msg)) {
+              throw err;
+            }
+            this.state.markUnloaded(threadId);
           }
         }
         await this.rpc("thread/delete", { threadId });
@@ -1997,6 +2069,7 @@ export class CodexBridgeService {
 
   getPanelStateFast() {
     const config = this.configStore.load();
+    const skill = readSkillMarkdown();
     const platform = process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : process.platform;
     const snap = this.cachedPanelData;
 
@@ -2007,6 +2080,9 @@ export class CodexBridgeService {
       codexLiveConfig: snap?.codexLiveConfig ?? null,
       configPath: this.configStore.configPath,
       defaultGuardrails: DEFAULT_GUARDRAILS,
+      skillText: skill.text,
+      skillPath: skill.path,
+      defaultSkillText: DEFAULT_SKILL_MD,
       version: snap?.version ?? { available: true, version: null, binary: "PATH" },
       environment: snap?.environment ?? [],
       account: snap?.account ?? null,
@@ -2058,6 +2134,9 @@ export class CodexBridgeService {
     codexLiveConfig: CodexLiveConfig | null;
     configPath: string;
     defaultGuardrails: string;
+    skillText: string;
+    skillPath: string;
+    defaultSkillText: string;
     version: CodexVersionInfo;
     environment: EnvironmentCheckItem[];
     account: Record<string, unknown> | null;
@@ -2165,6 +2244,7 @@ export class CodexBridgeService {
       };
     }
 
+    const skill = readSkillMarkdown();
     return {
       pluginVersion: this.runningPluginVersion,
       platform,
@@ -2172,6 +2252,9 @@ export class CodexBridgeService {
       codexLiveConfig,
       configPath: this.configStore.configPath,
       defaultGuardrails: DEFAULT_GUARDRAILS,
+      skillText: skill.text,
+      skillPath: skill.path,
+      defaultSkillText: DEFAULT_SKILL_MD,
       version,
       environment,
       account,

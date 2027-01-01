@@ -726,6 +726,49 @@
       gap: 8px;
       flex-wrap: wrap;
     }
+    .btn-clear-usage {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--r);
+      border: 1px solid var(--ui);
+      background: var(--bg);
+      color: var(--tx-2);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+    }
+    .btn-clear-usage .btn-icon {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+      opacity: 0.82;
+    }
+    .btn-clear-usage:hover:not(:disabled) {
+      color: var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 38%, var(--ui));
+      background: color-mix(in srgb, var(--danger) 7%, var(--bg));
+    }
+    .btn-clear-usage:hover:not(:disabled) .btn-icon,
+    .btn-clear-usage.confirm .btn-icon {
+      opacity: 1;
+    }
+    .btn-clear-usage.confirm {
+      color: var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 55%, var(--ui));
+      background: color-mix(in srgb, var(--danger) 12%, var(--bg));
+    }
+    .btn-clear-usage:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
     .seg button {
       border: none;
       background: transparent;
@@ -873,10 +916,10 @@
     }
     .notice.show { display: block; }
 
-    /* 追加提示词编辑框：独立分页下留足编辑空间，禁右下角拖拉角 + 细滚动条 */
+    /* 提示词编辑框：双区块对称高度，禁右下角拖拉角 + 细滚动条 */
     textarea {
       width: 100%;
-      height: 288px;
+      height: 224px;
       padding: 10px 12px;
       font-family: var(--mono);
       font-size: 13px;
@@ -894,6 +937,8 @@
     textarea::-webkit-scrollbar-button, body::-webkit-scrollbar-button { display: none; }
     textarea::-webkit-scrollbar-corner { background: transparent; }
     textarea:disabled { opacity: 0.45; }
+    textarea.inactive { opacity: 0.72; }
+    textarea.inactive:focus { opacity: 1; }
 
     .mono-path {
       margin-top: 10px;
@@ -2299,7 +2344,7 @@
         </svg>
         <span class="brand-text">
           <h1 class="title">hip-agy-codex</h1>
-          <span id="paneVer" class="ver-tag">0.1.5</span>
+          <span id="paneVer" class="ver-tag">0.1.6</span>
         </span>
       </div>
       <div class="pane-right">
@@ -2452,7 +2497,7 @@
           <button id="btnToggleEmail" class="eye-btn" type="button" title="显示账号" aria-label="显示或隐藏账号" style="display:none;"></button>
         </div>
         <div id="railEmailMeta" class="rail-email"></div>
-        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.5</span><span id="railCliMeta"></span></div>
+        <div id="railEnvLine" class="rail-cli">v<span id="pluginVer" class="ver-tag">0.1.6</span><span id="railCliMeta"></span></div>
       </div>
     </aside>
 
@@ -2488,7 +2533,10 @@
               <button type="button" data-urange="30d">近 30 天</button>
               <button type="button" data-urange="all">全部</button>
             </div>
-            <button id="btnClearUsage" class="act-btn danger" type="button" title="仅清统计，不删对话">清空记录</button>
+            <button id="btnClearUsage" class="btn-clear-usage" type="button">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+              <span id="btnClearUsageText">清空记录</span>
+            </button>
           </div>
         </div>
         <div id="usageTotalLine" class="kpi-grid">加载中...</div>
@@ -2599,7 +2647,7 @@
           <div class="row">
             <div class="row-label">
               <div class="name">当前版本</div>
-              <div id="updateStatusText" class="desc update-status">v0.1.5</div>
+              <div id="updateStatusText" class="desc update-status">v0.1.6</div>
             </div>
             <div class="row-ctrl">
               <button id="btnCheckUpdate" class="btn link" type="button">检查更新</button>
@@ -2660,7 +2708,7 @@
         <div class="section-head">
           <h2 class="section-title">低额度提醒</h2>
           <label class="switch">
-            <input id="quotaGuardEnabled" type="checkbox" />
+            <input id="quotaGuardEnabled" type="checkbox" checked />
             <span class="switch-track"></span>
             <span>开启</span>
           </label>
@@ -2688,7 +2736,7 @@
               </div>
               <div class="row-ctrl pct-ctrl">
                 <div class="num-unit">
-                  <input id="quota5hInput" type="number" inputmode="numeric" min="0" max="99" value="10" />
+                  <input id="quota5hInput" type="number" inputmode="numeric" min="0" max="99" value="5" />
                   <span>%</span>
                 </div>
                 <div class="preset-group" data-for="5h">
@@ -2706,7 +2754,7 @@
               </div>
               <div class="row-ctrl pct-ctrl">
                 <div class="num-unit">
-                  <input id="quotaWeeklyInput" type="number" inputmode="numeric" min="0" max="99" value="10" />
+                  <input id="quotaWeeklyInput" type="number" inputmode="numeric" min="0" max="99" value="5" />
                   <span>%</span>
                 </div>
                 <div class="preset-group" data-for="weekly">
@@ -2719,31 +2767,30 @@
           </div>
         </div>
       </section>
-    </div>
-
-    <!-- 设置 3：提示词 -->
-    <div id="panel-prompt" class="tab-panel" role="tabpanel">
-      <section class="section">
-        <div class="section-head">
-          <h3 class="section-title">Codex 追加提示词</h3>
-          <div class="row-ctrl">
-            <button id="btnResetGuardrails" class="btn link" type="button">恢复默认</button>
-            <label class="switch">
-              <input id="guardrailsEnabled" type="checkbox" />
-              <span class="switch-track"></span>
-              <span>启用</span>
-            </label>
-          </div>
-        </div>
-        <div class="meta-line" style="margin: 0 0 10px;">仅发给 Codex，下轮生效</div>
-        <textarea id="guardrailsText" spellcheck="false"></textarea>
-      </section>
 
       <section class="section">
         <div class="section-head">
           <h3 class="section-title">会话控制</h3>
         </div>
         <div class="rows">
+          <div class="row">
+            <div class="row-label">
+              <div class="name">结束对话处理</div>
+              <div class="desc">模型结束对话时先解锁，再按此项处理</div>
+            </div>
+            <div class="row-ctrl">
+              <div class="seg seg-3 ctrl-w" role="group" aria-label="结束对话处理">
+                <button type="button" data-closeaction="keep">保留</button>
+                <button type="button" data-closeaction="archive">归档</button>
+                <button type="button" data-closeaction="delete">删除</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="deleteCloseWarn" class="notice">
+            模型结束对话时将永久删除记录（本地用量统计保留）
+          </div>
+
           <div class="row">
             <div class="row-label">
               <div class="name">长任务回报间隔</div>
@@ -2754,6 +2801,40 @@
             </div>
           </div>
         </div>
+      </section>
+    </div>
+
+    <!-- 设置 3：提示词 -->
+    <div id="panel-prompt" class="tab-panel" role="tabpanel">
+      <section class="section">
+        <div class="section-head">
+          <div class="title-with-help">
+            <h3 class="section-title">Antigravity 技能手册（SKILL.md）</h3>
+            <span class="help-tip" data-tip="给主模型看的使用说明，保存后新对话生效">?</span>
+          </div>
+          <div class="row-ctrl">
+            <button id="btnResetSkill" class="btn link" type="button">恢复默认</button>
+          </div>
+        </div>
+        <textarea id="skillText" spellcheck="false"></textarea>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div class="title-with-help">
+            <h3 class="section-title">Codex 追加提示词</h3>
+            <span class="help-tip" data-tip="开启后附加给 Codex 的规则，保存后下轮生效">?</span>
+          </div>
+          <div class="row-ctrl">
+            <button id="btnResetGuardrails" class="btn link" type="button">恢复默认</button>
+            <label class="switch">
+              <input id="guardrailsEnabled" type="checkbox" />
+              <span class="switch-track"></span>
+              <span>启用</span>
+            </label>
+          </div>
+        </div>
+        <textarea id="guardrailsText" spellcheck="false" placeholder="开启后此处内容会附加给 Codex（下轮生效）"></textarea>
       </section>
     </div>
     </main>

@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { DEFAULT_GUARDRAILS } from "./config.js";
+import { DEFAULT_GUARDRAILS, DEFAULT_SKILL_MD, readSkillMarkdown, resetSkillMarkdown, saveSkillMarkdown } from "./config.js";
 import { CodexBridgeService } from "./service.js";
 import { applyUpdate, checkForUpdate, readPluginMeta } from "./update.js";
 
@@ -272,6 +272,7 @@ const configPatchSchema = z.object({
   quota5hMinRemainingPercent: z.number().int().min(0).max(99).optional(),
   quotaWeeklyMinRemainingPercent: z.number().int().min(0).max(99).optional(),
   defaultWaitSeconds: z.number().min(0).max(150).optional(),
+  closeThreadAction: z.enum(["keep", "archive", "delete"]).optional(),
   autoUpdate: z.boolean().optional(),
 });
 
@@ -280,10 +281,10 @@ server.registerTool(
   {
     title: "Codex control",
     description:
-      "Manage threads (status/wait/steer/interrupt/compact/revert/close/archive) or hot-update config & guardrails (config_set/reset_guardrails).",
+      "Manage threads (status/wait/steer/interrupt/compact/revert/close/archive/delete; close follows panel keep/archive/delete policy) or hot-update config & guardrails (config_set/reset_guardrails).",
     annotations: {
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: false,
     },
@@ -297,6 +298,7 @@ server.registerTool(
         "revert",
         "close",
         "archive",
+        "delete",
         "config_set",
         "reset_guardrails",
       ]),
@@ -625,6 +627,8 @@ server.registerTool(
       quota5hMinRemainingPercent: z.number().int().min(0).max(99).optional(),
       quotaWeeklyMinRemainingPercent: z.number().int().min(0).max(99).optional(),
       defaultWaitSeconds: z.number().min(0).max(150).optional(),
+      closeThreadAction: z.enum(["keep", "archive", "delete"]).optional(),
+      skillText: z.string().optional(),
       autoUpdate: z.boolean().optional(),
       codexBin: z.string().optional(),
     },
@@ -632,13 +636,22 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const saved = service.configStore.save(args);
+      const { skillText, ...configPatch } = args;
+      // 先写入插件目录的 SKILL.md，避免文件写入失败时 config.json 已部分生效
+      const savedSkill = skillText !== undefined ? saveSkillMarkdown(skillText) : readSkillMarkdown();
+      const nextPatch =
+        skillText !== undefined
+          ? { ...configPatch, skillCustomized: savedSkill.text !== DEFAULT_SKILL_MD }
+          : configPatch;
+      const saved = service.configStore.save(nextPatch);
       return {
         content: [{ type: "text" as const, text: "saved" }],
         structuredContent: {
           ok: true,
           config: saved,
           configPath: service.configStore.configPath,
+          skillText: savedSkill.text,
+          skillPath: savedSkill.path,
         },
       };
     } catch (err) {
@@ -651,7 +664,7 @@ server.registerTool(
   "app_reset_guardrails",
   {
     title: "Reset default guardrails",
-    description: "App-only: reset Codex developerInstructions to built-in 5 rules.",
+    description: "App-only: reset Codex developerInstructions to built-in concise Chinese rules.",
     inputSchema: {},
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -661,6 +674,28 @@ server.registerTool(
       content: [{ type: "text" as const, text: "reset" }],
       structuredContent: { ok: true, config: saved },
     };
+  }
+);
+
+server.registerTool(
+  "app_reset_skill",
+  {
+    title: "Reset default SKILL.md",
+    description: "App-only: reset local SKILL.md to built-in Chinese guide.",
+    inputSchema: {},
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async () => {
+    try {
+      const saved = resetSkillMarkdown();
+      service.configStore.save({ skillCustomized: false });
+      return {
+        content: [{ type: "text" as const, text: "reset" }],
+        structuredContent: { ok: true, skillText: saved.text, skillPath: saved.path },
+      };
+    } catch (err) {
+      return toErrorResult(err);
+    }
   }
 );
 
