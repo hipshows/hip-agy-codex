@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
-export const DEFAULT_PLUGIN_VERSION = "0.1.8";
+export const DEFAULT_PLUGIN_VERSION = "0.1.9";
 export const DEFAULT_GITHUB_REPO = "hipshows/hip-agy-codex";
 export const BUNDLE_ASSET_NAME = "hip-agy-codex.bundle.json.gz";
 export const MANIFEST_ASSET_NAME = "release-manifest.json";

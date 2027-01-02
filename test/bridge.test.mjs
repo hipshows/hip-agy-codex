@@ -347,7 +347,7 @@ test("auto-updater enforces SHA-256, path allowlist, anti-downgrade gate, deferr
       entryPoints: [path.join(rootDir, "src", "update.ts")],
       bundle: true,
       platform: "node",
-      target: "node20",
+      target: "node22",
       format: "esm",
       outfile: compiledUpdater,
     });
@@ -457,7 +457,7 @@ test("state manager enforces strict approval decisions, idempotent turn init, fi
       entryPoints: [path.join(rootDir, "src", "state.ts")],
       bundle: true,
       platform: "node",
-      target: "node20",
+      target: "node22",
       format: "esm",
       outfile: compiledState,
     });
@@ -558,7 +558,7 @@ test("bridge service regression checks", async (t) => {
     entryPoints: ["service.ts", "config.ts", "usage-ledger.ts", "ui/monitor-sequence.ts"].map((file) => path.join(rootDir, "src", file)),
     bundle: true,
     platform: "node",
-    target: "node20",
+    target: "node22",
     format: "esm",
     outdir: tmpDir,
     outExtension: { ".js": ".mjs" },

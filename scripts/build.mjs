@@ -14,7 +14,7 @@ await esbuild.build({
   entryPoints: [path.join(rootDir, "src/server.ts")],
   bundle: true,
   platform: "node",
-  target: "node20",
+  target: "node22",
   format: "esm",
   outfile: path.join(distDir, "server.mjs"),
   banner: {

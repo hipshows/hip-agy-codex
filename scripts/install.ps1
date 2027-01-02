@@ -46,16 +46,14 @@ try {
 
   $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
   if (-not $nodeCmd) {
-    Write-Warning "Node.js 20+ not found in PATH (Node.js 22.13+ or 24+ is required on Windows to sync Codex Desktop thread list on delete)."
+    Write-Warning "Node.js 22.13+ (or 24+) not found in PATH."
   } else {
     $nodeVer = (& $nodeCmd.Source -v 2>$null | Out-String).Trim()
     if ($nodeVer -match "^v(\d+)\.(\d+)") {
       $nodeMajor = [int]$Matches[1]
       $nodeMinor = [int]$Matches[2]
-      if ($nodeMajor -lt 20) {
-        Write-Warning "Detected Node.js $nodeVer; Node.js 20+ is required (22.13+ or 24+ on Windows for Codex Desktop thread list sync)."
-      } elseif ($nodeMajor -lt 22 -or ($nodeMajor -eq 22 -and $nodeMinor -lt 13)) {
-        Write-Warning "Detected Node.js $nodeVer; core plugin works, but syncing Codex Desktop thread list on delete on Windows requires Node.js 22.13+ or 24+."
+      if ($nodeMajor -lt 22 -or ($nodeMajor -eq 22 -and $nodeMinor -lt 13)) {
+        Write-Warning "Detected Node.js $nodeVer; Node.js 22.13+ (or 24+) is required."
       }
     }
   }

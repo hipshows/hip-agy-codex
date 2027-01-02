@@ -2591,9 +2591,7 @@ export class CodexBridgeService {
     const config = this.configStore.load();
 
     const [nodeMajor = 0, nodeMinor = 0] = process.versions.node.split(".").map((n) => Number(n) || 0);
-    const nodeOk = nodeMajor >= 20;
-    const nodeHasDesktopSync =
-      process.platform === "darwin" || nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 13);
+    const nodeOk = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 13);
     const cliVerClean = version.version ? version.version.replace(/^codex-cli\s+/i, "") : "";
     const loggedIn = Boolean(account && (account as { loggedIn?: boolean }).loggedIn);
     const appServerOk = !error && this.client.isRunning();
@@ -2606,10 +2604,7 @@ export class CodexBridgeService {
             label: "Node.js",
             ok: nodeOk,
             value: `v${process.versions.node}`,
-            hint: nodeOk ? undefined : "需要 Node.js 20+",
-            ...(nodeOk && !nodeHasDesktopSync
-              ? { tooltip: "同步 Codex 桌面列表需 Node.js 22.13+ 或 24+" }
-              : {}),
+            hint: nodeOk ? undefined : "需要 Node.js 22.13+",
           },
           {
             key: "cli",

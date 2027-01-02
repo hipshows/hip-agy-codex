@@ -52,7 +52,16 @@ unzip -oq "${TMP_DIR}/hip-agy-codex.zip" -d "$TARGET_DIR"
 echo "Installed hip-agy-codex to: ${TARGET_DIR}"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "Warning: Node.js 20+ not found in PATH."
+  echo "Warning: Node.js 22.13+ (or 24+) not found in PATH."
+else
+  NODE_VER="$(node -v 2>/dev/null || true)"
+  NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+)\.([0-9]+).*/\1/')"
+  NODE_MINOR="$(printf '%s' "$NODE_VER" | sed -E 's/^v([0-9]+)\.([0-9]+).*/\2/')"
+  if echo "$NODE_MAJOR" | grep -Eq '^[0-9]+$' && echo "$NODE_MINOR" | grep -Eq '^[0-9]+$'; then
+    if [ "$NODE_MAJOR" -lt 22 ] || { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 13 ]; }; then
+      echo "Warning: Detected Node.js ${NODE_VER}; Node.js 22.13+ (or 24+) is required."
+    fi
+  fi
 fi
 if ! command -v codex >/dev/null 2>&1; then
   echo "Warning: Codex CLI not found. Install via: npm install -g @openai/codex && codex login"

@@ -1050,9 +1050,45 @@ function sameCwd(a?: string | null, b?: string | null): boolean {
   return Boolean(na && nb && na === nb);
 }
 
+function sameProjectOption(a?: ProjectOption | null, b?: ProjectOption | null): boolean {
+  if (!a || !b) return false;
+  if (a.cwd && b.cwd) return sameCwd(a.cwd, b.cwd);
+  return a.key === b.key;
+}
+
 function getMonitorProjectOptions(mon: MonitorState | null | undefined): ProjectOption[] {
-  if (mon?.projectOptions && mon.projectOptions.length > 0) return mon.projectOptions;
-  return (mon?.projects ?? []).map((p) => ({ key: p, label: p }));
+  const base: ProjectOption[] =
+    mon?.projectOptions && mon.projectOptions.length > 0
+      ? [...mon.projectOptions]
+      : (mon?.projects ?? []).map((p) => ({ key: p, label: p }));
+  const fallbackName = (mon?.activeProject || mon?.currentProject || "").trim();
+  if (fallbackName) {
+    const exists = base.some((p) =>
+      mon?.currentCwd && p.cwd ? sameCwd(p.cwd, mon.currentCwd) : p.label === fallbackName || p.key === fallbackName
+    );
+    if (!exists) {
+      base.unshift({ key: fallbackName, label: fallbackName, ...(mon?.currentCwd ? { cwd: mon.currentCwd } : {}) });
+    }
+  }
+  return base;
+}
+
+function resolveInitialProjectOption(mon: MonitorState | null | undefined): ProjectOption | null {
+  if (!mon) return null;
+  const options = getMonitorProjectOptions(mon);
+  if (mon.currentCwd) {
+    const byCwd = options.find((p) => sameCwd(p.cwd, mon.currentCwd));
+    if (byCwd) return byCwd;
+  }
+  const name = (mon.activeProject || mon.currentProject || "").trim();
+  if (!name) return null;
+  return (
+    options.find((p) => p.label === name || p.key === name) || {
+      key: name,
+      label: name,
+      ...(mon.currentCwd ? { cwd: mon.currentCwd } : {}),
+    }
+  );
 }
 
 function openScopeMenu() {
@@ -1065,8 +1101,8 @@ function openScopeMenu() {
   }
   const mon = lastMonitor;
   const projects = getMonitorProjectOptions(mon);
-  const curProj = mon?.currentProject || "";
-  const curOpt = mon?.currentCwd ? projects.find((p) => sameCwd(p.cwd, mon.currentCwd)) : undefined;
+  const currentActiveOpt =
+    paneProjectFilter === "__all__" ? null : paneProjectFilter || resolveInitialProjectOption(mon);
   elPaneScopeMenu.innerHTML = "";
 
   const addItem = (label: string, val: typeof paneProjectFilter, active: boolean, title?: string) => {
@@ -1091,23 +1127,15 @@ function openScopeMenu() {
     elPaneScopeMenu.appendChild(btn);
   };
 
-  if (curProj) {
-    const isCurrentActive =
-      paneProjectFilter === null ||
-      (paneProjectFilter !== "__all__" && Boolean(mon?.currentCwd) && sameCwd(paneProjectFilter.cwd, mon?.currentCwd));
-    addItem(`当前项目 · ${curOpt?.label || curProj}`, null, isCurrentActive, mon?.currentCwd || curProj);
-  }
   for (const p of projects) {
-    if (curProj) {
-      if (mon?.currentCwd && sameCwd(p.cwd, mon.currentCwd)) continue;
-      if (!mon?.currentCwd && !p.cwd && p.label === curProj) continue;
-    }
-    const isActive = paneProjectFilter !== null && paneProjectFilter !== "__all__" && paneProjectFilter.key === p.key;
+    const isActive = sameProjectOption(currentActiveOpt, p);
     addItem(p.label, p, isActive, p.cwd || p.label);
   }
-  const sep = document.createElement("div");
-  sep.className = "ctx-sep";
-  elPaneScopeMenu.appendChild(sep);
+  if (projects.length > 0) {
+    const sep = document.createElement("div");
+    sep.className = "ctx-sep";
+    elPaneScopeMenu.appendChild(sep);
+  }
   addItem("全部项目", "__all__", paneProjectFilter === "__all__");
 
   elPaneScopeMenu.classList.add("open");
@@ -2016,6 +2044,11 @@ function renderPaneScopeButton(mon: MonitorState) {
 
 function renderPaneMonitor(rawMon: MonitorState) {
   const mon = normalizePaneMonitorScope(rawMon);
+  // 首次完整水合完成后锁定初始项目，避免多项目并行时后台其他项目的 Codex 调用导致侧栏自动跳切
+  if (hasHydratedOnce && paneProjectFilter === null) {
+    const initOpt = resolveInitialProjectOption(mon);
+    if (initOpt) paneProjectFilter = initOpt;
+  }
   if (selectedPaneThreadId && !mon.threads.some((t) => t.threadId === selectedPaneThreadId)) {
     selectedPaneThreadId = null;
     expandedTurnKey = null;
@@ -2710,7 +2743,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   lastPaneQuotaSig = "";
   lastQuota = state.account?.quota ?? null;
 
-  const pluginVer = state.pluginVersion || "0.1.8";
+  const pluginVer = state.pluginVersion || "0.1.9";
   elPluginVer.textContent = pluginVer;
   elPaneVer.textContent = pluginVer;
   if (!btnApplyUpdate.dataset.version) {
@@ -2883,7 +2916,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   }
 }
 
-const app = new App({ name: "hip-agy-codex", version: "0.1.8" }, {});
+const app = new App({ name: "hip-agy-codex", version: "0.1.9" }, {});
 
 function inferThemeFromColor(colorStr?: string): "dark" | "light" | null {
   if (!colorStr) return null;
