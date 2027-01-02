@@ -2029,6 +2029,21 @@ test("bridge service regression checks", async (t) => {
     assert.equal(old.prepare("SELECT catalog_revision FROM local_thread_catalog_metadata").get().catalog_revision, 6);
     assert.deepEqual(old.prepare("SELECT host_id,thread_id FROM local_thread_catalog WHERE missing_candidate=1").all().map(r => [r.host_id,r.thread_id]), [["local","old"]]);
     assert.equal(visibleCount(), 4);
+
+    if (process.platform !== "darwin") {
+      const origGetBuiltin = process.getBuiltinModule;
+      process.getBuiltinModule = () => undefined;
+      try {
+        const archivedNoSqlite = await svc.manageThread({ action: "archive", threadId: "missing-sqlite-arch" });
+        assert.equal(archivedNoSqlite.archived, true);
+        assert.equal(archivedNoSqlite.desktopWarning, "核对桌面列表需 Node 22.13+");
+        const deletedNoSqlite = await del("missing-sqlite-del");
+        assert.equal(deletedNoSqlite.deleted, true);
+        assert.equal(deletedNoSqlite.desktopWarning, "桌面列表同步需 Node 22.13+");
+      } finally {
+        process.getBuiltinModule = origGetBuiltin;
+      }
+    }
   });
 
   await t.test("panel rejects stale polls across deletion, overlapping actions and project refresh", async () => {

@@ -2590,8 +2590,10 @@ export class CodexBridgeService {
     // 异步 RPC 完成后重读最新配置，防止后台水合返回保存前的旧快照覆盖新配置
     const config = this.configStore.load();
 
-    const nodeMajor = Number(process.versions.node.split(".")[0] || 0);
+    const [nodeMajor = 0, nodeMinor = 0] = process.versions.node.split(".").map((n) => Number(n) || 0);
     const nodeOk = nodeMajor >= 20;
+    const nodeHasDesktopSync =
+      process.platform === "darwin" || nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 13);
     const cliVerClean = version.version ? version.version.replace(/^codex-cli\s+/i, "") : "";
     const loggedIn = Boolean(account && (account as { loggedIn?: boolean }).loggedIn);
     const appServerOk = !error && this.client.isRunning();
@@ -2605,6 +2607,9 @@ export class CodexBridgeService {
             ok: nodeOk,
             value: `v${process.versions.node}`,
             hint: nodeOk ? undefined : "需要 Node.js 20+",
+            ...(nodeOk && !nodeHasDesktopSync
+              ? { tooltip: "同步 Codex 桌面列表需 Node.js 22.13+ 或 24+" }
+              : {}),
           },
           {
             key: "cli",

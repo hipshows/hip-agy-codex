@@ -68,7 +68,7 @@
 
 ## 前置环境
 
-- Node.js 20+
+- Node.js 20+（Windows 配合 Codex Desktop 在删除会话时同步清理桌面列表，需 Node.js 22.13+ 或 24+）
 - 已安装 Codex CLI 并登录：
   ```bash
   npm install -g @openai/codex

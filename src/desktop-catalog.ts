@@ -6,11 +6,17 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
-// 两个驱动使用相同的查询和事务。旧版 Node 在 macOS 上使用系统自带的 sqlite3。
+class MissingBuiltinSqliteError extends Error {
+  constructor() {
+    super("当前 Node 缺少内置 SQLite（需 Node.js 22.13+ 或 24+）");
+  }
+}
+
+// 两个驱动使用相同的查询和事务。Node 22.13+（或 24+）使用免标志内置 node:sqlite；旧版 Node 仅在 macOS 上回退系统自带 sqlite3。
 async function scalar(file: string, query: string, mutation?: string): Promise<number> {
   const sqlite = process.getBuiltinModule?.("node:sqlite");
   if (!sqlite) {
-    if (process.platform !== "darwin") throw new Error("当前 Node 缺少内置 SQLite");
+    if (process.platform !== "darwin") throw new MissingBuiltinSqliteError();
     const args = ["-batch", "-bail", "-init", "/dev/null", "-cmd", ".timeout 250"];
     if (!mutation) args.push("-readonly");
     const { stdout } = await run("/usr/bin/sqlite3", [...args, file, (mutation ?? "") + query], { timeout: 3000 });
@@ -71,6 +77,9 @@ export async function syncDesktopCatalog(
     }
   } catch (err) {
     console.error("处理 Codex 桌面列表失败", err);
+    if (err instanceof MissingBuiltinSqliteError) {
+      return action === "delete" ? "桌面列表同步需 Node 22.13+" : "核对桌面列表需 Node 22.13+";
+    }
     return action === "delete" ? "桌面列表同步失败" : "未能核对 Codex 桌面列表";
   }
 }
