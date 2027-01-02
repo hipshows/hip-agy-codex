@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CodexAppServerClient } from "./app-server.js";
+import { syncDesktopCatalog } from "./desktop-catalog.js";
 import { cwdEquals, detectCodexVersionAsync, normalizeCwd } from "./codex-path.js";
 import {
   buildEffectiveDeveloperInstructions,
@@ -14,12 +16,19 @@ import {
   type ApprovalsReviewer,
   type CodexControlConfig,
   type OutputVerbosity,
-  type SandboxMode,
   type ServiceTier,
+  type SandboxMode,
 } from "./config.js";
 import { ThreadStateManager } from "./state.js";
 import { readPluginMeta } from "./update.js";
-import { extractProjectName, matchesScope, projectKey, UsageLedger, type UsageLedgerSummary } from "./usage-ledger.js";
+import {
+  extractProjectName,
+  matchesScope,
+  projectKey,
+  UsageLedger,
+  type TurnMetricRecord,
+  type UsageLedgerSummary,
+} from "./usage-ledger.js";
 
 export interface EnvironmentCheckItem {
   key: string;
@@ -255,6 +264,9 @@ const FULL_RATE_LIMITS_TTL_MS = 15_000;
 
 type CodexVersionInfo = Awaited<ReturnType<typeof detectCodexVersionAsync>>;
 
+const SUBAGENT_KINDS = ["subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther"];
+const ALL_THREAD_KINDS = ["cli", "vscode", "exec", "appServer", "unknown", ...SUBAGENT_KINDS];
+
 export class CodexBridgeService {
   readonly configStore: ConfigStore;
   readonly ledger: UsageLedger;
@@ -268,6 +280,14 @@ export class CodexBridgeService {
   private cachedVersion: { bin: string; at: number; info: CodexVersionInfo } | null = null;
   private versionInFlight = new Map<string, Promise<CodexVersionInfo>>();
   private threadLocks = new Map<string, Promise<void>>();
+  private pendingReviewHydrations = new Map<string, Promise<void>>();
+  private consumedReviewSubthreads = new Set<string>();
+  private childThreadsByParent = new Map<string, Set<string>>();
+  // 只记录各次列表读取期间发生的移除，后续真正的取消归档不受影响。
+  private monitorReads = new Set<{ removed: Set<string>; unloaded: Set<string> }>();
+  private cachedLoadedIds?: Set<string>;
+  private orphanReconcileDone = false;
+  private orphanReconcileInFlight: Promise<{ archived: string[] }> | null = null;
   private hostRootCwds: string[] = [];
   private lastActiveCwd: string | null = null;
   private cachedPanelData: {
@@ -302,17 +322,35 @@ export class CodexBridgeService {
     this.ledger = new UsageLedger(this.configStore.dataDir);
     this.state = new ThreadStateManager({
       onRateLimitsUpdate: (rl) => this.handleLiveRateLimits(rl),
-      onTurnCompleted: (rec) => this.ledger.record(rec),
-      onThreadDeleted: (threadId) => {
-        if (this.cachedRemoteThreads) {
-          this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== threadId);
+      onTurnCompleted: (rec, meta) => {
+        this.ledger.record(rec);
+        if (meta.isReviewTurn && rec.totalTokens === 0 && this.client.isRunning()) {
+          const p = this.hydrateReviewTurnUsage(rec).finally(() => {
+            if (this.pendingReviewHydrations.get(rec.threadId) === p) {
+              this.pendingReviewHydrations.delete(rec.threadId);
+            }
+          });
+          this.pendingReviewHydrations.set(rec.threadId, p);
         }
+      },
+      onThreadDeleted: (threadId) => this.cleanupLocalThreadRefs(threadId),
+      onThreadUnloaded: (threadId) => {
+        for (const read of this.monitorReads) read.unloaded.add(threadId);
+        this.cachedLoadedIds?.delete(threadId);
+      },
+      onTurnSettled: (threadId, turnId) => this.scheduleIdleRelease(threadId, turnId),
+      onSubthreadStarted: (parentThreadId, childThreadId) => {
+        this.recordChildThread(parentThreadId, childThreadId);
       },
     });
     this.client = new CodexAppServerClient({
       onNotification: (method, params) => this.state.handleNotification(method, params),
       onServerRequest: (id, method, params) => this.state.handleServerRequest(this.client, id, method, params),
-      onDisconnect: (reason) => this.state.onDisconnect(reason),
+      onDisconnect: (reason) => {
+        this.orphanReconcileDone = false;
+        this.cachedLoadedIds = undefined;
+        this.state.onDisconnect(reason);
+      },
     });
   }
 
@@ -320,9 +358,173 @@ export class CodexBridgeService {
     this.client.close();
   }
 
+  private recordChildThread(parentThreadId: string, childThreadId: string): void {
+    const p = parentThreadId.trim();
+    const c = childThreadId.trim();
+    if (!p || !c || p === c) return;
+    let set = this.childThreadsByParent.get(p);
+    if (!set) {
+      set = new Set<string>();
+      this.childThreadsByParent.set(p, set);
+      if (this.childThreadsByParent.size > 300) {
+        const oldest = this.childThreadsByParent.keys().next().value;
+        if (oldest) this.childThreadsByParent.delete(oldest);
+      }
+    }
+    set.add(c);
+  }
+
+  /**
+   * Codex review/start 在内部派生 subAgentReview 子会话执行模型推理，父线程不推送 tokenUsage；
+   * 轮次结束时从本地关联子会话 rollout 文件回填精确 Token、缓存率、速度与首包耗时。
+   */
+  private async hydrateReviewTurnUsage(rec: TurnMetricRecord): Promise<void> {
+    try {
+      const res = await this.rpc<{ data?: Array<Record<string, unknown>> }>(
+        "thread/list",
+        {
+          limit: 20,
+          sourceKinds: ["subAgentReview"],
+          sortKey: "updated_at",
+        },
+        5_000
+      );
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      for (const r of rows) {
+        const id = asStr(r.id);
+        const parentId = asStr(r.parentThreadId);
+        if (id && parentId) this.recordChildThread(parentId, id);
+      }
+      const candidates = rows
+        .filter((r) => {
+          const id = asStr(r.id);
+          return id && asStr(r.parentThreadId) === rec.threadId && !this.consumedReviewSubthreads.has(id);
+        })
+        .sort((a, b) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0));
+      const target = candidates[0];
+      if (!target) return;
+      const subId = asStr(target.id);
+      const rolloutPath = asStr(target.path);
+      if (!rolloutPath) return;
+
+      const raw = await fs.promises.readFile(rolloutPath, "utf8");
+      let inputTokens = 0;
+      let cachedTokens = 0;
+      let outputRaw = 0;
+      let reasoningRaw = 0;
+      let totalTokens = 0;
+      let hasTokenCount = false;
+      let recInputSum = 0;
+      let recCachedSum = 0;
+      let recOutputSum = 0;
+      let recReasoningSum = 0;
+      let recTotalSum = 0;
+      let turnStartTs: number | null = null;
+      let firstModelTs: number | null = null;
+
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        let obj: Record<string, unknown>;
+        try {
+          obj = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const lineTs = typeof obj.timestamp === "string" ? Date.parse(obj.timestamp) : NaN;
+        const type = asStr(obj.type);
+        const payload = asObj(obj.payload);
+
+        if (type === "turn_context" && turnStartTs === null && Number.isFinite(lineTs)) {
+          turnStartTs = lineTs;
+        } else if (type === "response_item" && firstModelTs === null && Number.isFinite(lineTs)) {
+          const pType = asStr(payload.type);
+          const role = asStr(payload.role);
+          if (
+            pType !== "additional_tools" &&
+            role !== "developer" &&
+            role !== "user" &&
+            role !== "system"
+          ) {
+            firstModelTs = lineTs;
+          }
+        } else if (type === "event_msg" && asStr(payload.type) === "token_count") {
+          const totalUsage = asObj(asObj(payload.info).total_token_usage);
+          if (typeof totalUsage.total_tokens === "number") {
+            inputTokens = Math.max(0, Number(totalUsage.input_tokens ?? 0));
+            cachedTokens = Math.max(0, Number(totalUsage.cached_input_tokens ?? 0));
+            outputRaw = Math.max(0, Number(totalUsage.output_tokens ?? 0));
+            reasoningRaw = Math.max(0, Number(totalUsage.reasoning_output_tokens ?? 0));
+            totalTokens = Math.max(0, Number(totalUsage.total_tokens ?? 0));
+            hasTokenCount = true;
+          }
+        } else if (type === "token_usage_record") {
+          const u = asObj(payload.usage);
+          if (typeof u.total_tokens === "number") {
+            recInputSum += Math.max(0, Number(u.input_tokens ?? 0));
+            recCachedSum += Math.max(0, Number(u.cached_input_tokens ?? 0));
+            recOutputSum += Math.max(0, Number(u.output_tokens ?? 0));
+            recReasoningSum += Math.max(0, Number(u.reasoning_output_tokens ?? 0));
+            recTotalSum += Math.max(0, Number(u.total_tokens ?? 0));
+          }
+        }
+      }
+
+      if (!hasTokenCount && recTotalSum > 0) {
+        inputTokens = recInputSum;
+        cachedTokens = recCachedSum;
+        outputRaw = recOutputSum;
+        reasoningRaw = recReasoningSum;
+        totalTokens = recTotalSum;
+      }
+      if (totalTokens <= 0) return;
+
+      if (subId) {
+        this.consumedReviewSubthreads.add(subId);
+        if (this.consumedReviewSubthreads.size > 200) {
+          const oldest = this.consumedReviewSubthreads.values().next().value;
+          if (oldest) this.consumedReviewSubthreads.delete(oldest);
+        }
+      }
+
+      const outputTokens =
+        inputTokens + outputRaw === totalTokens
+          ? outputRaw
+          : Math.max(outputRaw, Math.min(outputRaw + reasoningRaw, Math.max(0, totalTokens - inputTokens)));
+      const subTtftMs =
+        turnStartTs !== null && firstModelTs !== null && firstModelTs >= turnStartTs
+          ? Math.round(firstModelTs - turnStartTs)
+          : undefined;
+
+      this.ledger.updateTurnUsage(
+        { threadId: rec.threadId, turnId: rec.turnId, ts: rec.ts },
+        {
+          inputTokens,
+          cachedTokens,
+          outputTokens,
+          totalTokens,
+          ...(subTtftMs !== undefined ? { ttftMs: subTtftMs } : {}),
+        }
+      );
+      this.state.applyExternalTurnUsage(rec.threadId, {
+        inputTokens,
+        cachedTokens,
+        outputTokens,
+        totalTokens,
+      });
+    } catch {
+      /* 子会话审计文件不可读时保持已有首字与耗时统计 */
+    }
+  }
+
   async ensureConnected(): Promise<void> {
     const cfg = this.configStore.load();
     await this.client.ensureConnected(cfg.codexBin || undefined);
+    this.scheduleOrphanSubthreadReconcile();
+  }
+
+  scheduleOrphanSubthreadReconcile(): void {
+    if (this.orphanReconcileDone || this.orphanReconcileInFlight || !this.client.isRunning()) return;
+    void this.reconcileOrphanSubthreads().catch((err) => console.error("历史子会话核对失败", err));
   }
 
   setHostRoots(cwds: string[]): void {
@@ -454,6 +656,27 @@ export class CodexBridgeService {
       appliedGuardrailsHash: devInstr.hash,
     });
     return shouldInject;
+  }
+
+  // 与续聊、显式关闭串行。启动请求超时也可能已在服务端执行，先核对服务端状态。
+  private scheduleIdleRelease(threadId: string, turnId?: string | null): void {
+    const st = this.state.get(threadId);
+    if (!st?.loaded || !this.client.isRunning()) return;
+    const expected = turnId === undefined ? st.lastTurnId : turnId;
+    const idle = () => this.state.get(threadId) === st && st.loaded && st.lastTurnId === expected &&
+      !this.state.hasActiveWork(st) && this.client.isRunning();
+    void this.withThreadLock(threadId, async () => {
+      if (!idle()) return;
+      if (turnId === undefined) {
+        const { thread } = await this.rpc<{ thread: { status: { type: string } } }>(
+          "thread/read", { threadId, includeTurns: false }, 5_000
+        );
+        if (!idle()) return;
+        if (thread.status.type === "notLoaded") return this.state.markUnloaded(threadId);
+        if (thread.status.type !== "idle") return;
+      }
+      await this.releaseThread(threadId);
+    }).catch((err) => console.error("空闲会话释放失败", threadId, err));
   }
 
   private async rpc<T = Record<string, unknown>>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
@@ -770,7 +993,7 @@ export class CodexBridgeService {
       disableGuardrails: opts.disableGuardrails,
     });
 
-    let activeThreadId = opts.threadId?.trim() || "";
+    let activeThreadId = opts.forkFrom?.trim() ? "" : opts.threadId?.trim() || "";
     let effectiveCwd = explicitCwd;
     let guardrailsHotReloaded = false;
 
@@ -892,7 +1115,8 @@ export class CodexBridgeService {
 
       try {
         const turnRes = await this.rpc<{ turn?: Record<string, unknown> }>("turn/start", turnParams);
-        const turnId = asStr(asObj(turnRes.turn).id) || "pending";
+        const turnObj = asObj(turnRes.turn);
+        const turnId = asStr(turnObj.rootTurnId) || asStr(turnObj.id) || "pending";
         this.state.markTurnStarting(activeThreadId, turnId);
       } catch (err) {
         st.model = prevMeta.model;
@@ -904,11 +1128,14 @@ export class CodexBridgeService {
 
     this.state.beginTurnStart();
     try {
-      if (activeThreadId && !opts.forkFrom?.trim()) {
+      if (activeThreadId) {
         await this.withThreadLock(activeThreadId, startChatTurn);
       } else {
         await startChatTurn();
       }
+    } catch (err) {
+      this.scheduleIdleRelease(activeThreadId);
+      throw err;
     } finally {
       this.state.endTurnStart();
     }
@@ -1041,8 +1268,12 @@ export class CodexBridgeService {
         target: reviewTarget,
       });
       revThreadId = asStr(revRes.reviewThreadId) || activeThreadId;
-      const turnId = asStr(asObj(revRes.turn).id) || "review";
+      if (revThreadId !== activeThreadId) this.recordChildThread(activeThreadId, revThreadId);
+      const revTurnObj = asObj(revRes.turn);
+      const turnId = asStr(revTurnObj.rootTurnId) || asStr(revTurnObj.id) || "review";
+      const revState = this.state.getOrCreate(revThreadId, { loaded: true });
       this.state.markTurnStarting(revThreadId, turnId);
+      revState.isReviewTurn = true;
     };
 
     this.state.beginTurnStart();
@@ -1052,11 +1283,18 @@ export class CodexBridgeService {
       } else {
         await startReviewTurn();
       }
+    } catch (err) {
+      this.scheduleIdleRelease(activeThreadId);
+      throw err;
     } finally {
       this.state.endTurnStart();
     }
 
     await this.state.waitFor([revThreadId], "all", waitSeconds);
+    const pendingHydrate = this.pendingReviewHydrations.get(revThreadId);
+    if (pendingHydrate) {
+      await pendingHydrate;
+    }
     const summary = this.state.buildSummary(revThreadId);
     const postAlert = this.getCachedQuotaAlert(this.configStore.load());
     if (postAlert) {
@@ -1218,6 +1456,7 @@ export class CodexBridgeService {
           } catch (err) {
             nextWaiter?.cancel();
             if (cur.status === "inProgress") cur.status = prevStatus;
+            this.scheduleIdleRelease(threadId);
             throw err;
           }
           return { st: cur, waiter: nextWaiter };
@@ -1245,8 +1484,12 @@ export class CodexBridgeService {
           await this.rpc("thread/resume", { threadId, excludeTurns: true });
           this.state.getOrCreate(threadId, { loaded: true });
         }
-        await this.rpc("thread/revert", { threadId, beforeTurnId: opts.beforeTurnId });
-        this.state.clearTurnSummary(threadId);
+        try {
+          await this.rpc("thread/revert", { threadId, beforeTurnId: opts.beforeTurnId });
+          this.state.clearTurnSummary(threadId);
+        } finally {
+          this.scheduleIdleRelease(threadId);
+        }
       });
       return { ok: true, threadId, revertedBeforeTurnId: opts.beforeTurnId };
     }
@@ -1288,20 +1531,14 @@ export class CodexBridgeService {
       for (const st of this.state.listTracked()) {
         if (st.loaded) idSet.add(st.threadId);
       }
-      if (this.client.isRunning()) {
-        const loadedRes = await this.rpc<{ data?: unknown[] }>("thread/loaded/list", {}).catch(() => ({ data: [] }));
-        if (Array.isArray(loadedRes.data)) {
-          for (const rawId of loadedRes.data) {
-            if (typeof rawId === "string" && rawId.trim()) idSet.add(rawId.trim());
-          }
-        }
-      }
+      if (this.client.isRunning()) for (const id of await this.loadedThreadIds()) idSet.add(id);
       targets = [...idSet];
     }
 
     const closed: string[] = [];
     const archived: string[] = [];
     const deleted: string[] = [];
+    const desktopWarnings: Record<string, string> = {};
     const skippedActive: string[] = [];
     const statuses: Record<string, string> = {};
 
@@ -1315,50 +1552,19 @@ export class CodexBridgeService {
           skippedActive.push(id);
           return;
         }
-        // 任何结束策略均先释放会话锁；真实 RPC 异常（非未加载）时中止后续归档或删除
-        if (this.client.isRunning()) {
-          if (configuredAction === "keep") {
-            const res = await this.rpc<{ status?: string }>("thread/unsubscribe", { threadId: id });
-            statuses[id] = asStr(res.status) || "unsubscribed";
+        if (configuredAction === "keep") {
+          statuses[id] = await this.releaseThread(id);
+        } else {
+          const { desktopWarning } = await this.changeThreadTree(configuredAction, id);
+          if (desktopWarning) desktopWarnings[id] = desktopWarning;
+          if (configuredAction === "archive") {
+            statuses[id] = "archived";
+            archived.push(id);
           } else {
-            try {
-              await this.rpc("thread/unsubscribe", { threadId: id });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              if (!/not[\s_-]*loaded|not[\s_-]*found|no[\s_-]*such/i.test(msg)) {
-                throw err;
-              }
-            }
+            statuses[id] = "deleted";
+            deleted.push(id);
           }
-        } else if (configuredAction === "keep") {
-          statuses[id] = "notLoaded";
         }
-        this.state.markUnloaded(id);
-
-        if (configuredAction === "archive") {
-          await this.rpc("thread/archive", { threadId: id });
-          this.state.remove(id);
-          if (this.cachedRemoteThreads) {
-            this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== id);
-          }
-          statuses[id] = "archived";
-          archived.push(id);
-          closed.push(id);
-          return;
-        }
-
-        if (configuredAction === "delete") {
-          await this.rpc("thread/delete", { threadId: id });
-          this.state.remove(id);
-          if (this.cachedRemoteThreads) {
-            this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== id);
-          }
-          statuses[id] = "deleted";
-          deleted.push(id);
-          closed.push(id);
-          return;
-        }
-
         closed.push(id);
       });
     }
@@ -1370,9 +1576,267 @@ export class CodexBridgeService {
       closed,
       ...(archived.length > 0 ? { archived } : {}),
       ...(deleted.length > 0 ? { deleted } : {}),
+      ...(Object.keys(desktopWarnings).length ? { desktopWarnings } : {}),
       ...(skippedActive.length > 0 ? { skippedActive } : {}),
-      ...(hasExplicitTarget || closed.length > 0 ? { statuses } : { statuses }),
+      statuses,
     };
+  }
+
+  private async loadedThreadIds(): Promise<Set<string>> {
+    const ids = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const page: { data: string[]; nextCursor?: string | null } = await this.rpc(
+        "thread/loaded/list", cursor ? { cursor } : {}, 5_000
+      );
+      if (!Array.isArray(page?.data)) throw new Error("Codex 未返回已加载会话列表");
+      for (const id of page.data) if (typeof id === "string" && id.trim()) ids.add(id.trim());
+      cursor = page.nextCursor || null;
+    } while (cursor);
+    return ids;
+  }
+
+  private async releaseThread(threadId: string): Promise<string> {
+    if (!this.client.isRunning()) {
+      this.state.markUnloaded(threadId);
+      return "notLoaded";
+    }
+    // 退订成功只表示不再接收轮次事件，真正释放写锁要等 thread/closed。
+    const closed = this.state.waitForUnload(threadId, 10);
+    try {
+      const { status } = await this.rpc<{ status: string }>("thread/unsubscribe", { threadId }, 10_000);
+      if (status === "notLoaded") {
+        this.state.markUnloaded(threadId);
+      } else if (status === "notSubscribed" || !(await closed.promise)) {
+        // 已退订的客户端不一定还能收到 closed。必须由本进程的完整加载列表确认。
+        if ((await this.loadedThreadIds()).has(threadId)) {
+          throw new Error("Codex 仍加载此会话，尚未确认释放，请稍后重试");
+        }
+        this.state.markUnloaded(threadId);
+      }
+      return status;
+    } finally {
+      closed.cancel();
+    }
+  }
+
+  private isMissingRolloutError(msg: string, id: string): boolean {
+    const detail = msg.replace(/^RPC thread\/(?:read|delete|archive) failed \[-?\d+\]: /, "");
+    return detail === `no rollout found for thread id ${id}` || detail === `thread not loaded: ${id}`;
+  }
+
+  private translateLifecycleError(action: "archive" | "delete", err: unknown): Error {
+    const raw = err instanceof Error ? err.message : String(err);
+    const label = action === "delete" ? "删除" : "归档";
+    if (/already has an active writer|already has a live local writer/i.test(raw)) {
+      return new Error(`未${label}，Codex 报告会话写锁冲突，无法确认持有方。请等待释放后重试`);
+    }
+    if (/forked history still references it/i.test(raw)) {
+      return new Error(`该会话存在分叉子会话引用，无法直接删除，请先删除分叉会话或改用归档`);
+    }
+    if (/delete the attached thread first/i.test(raw)) {
+      return new Error(`该会话有关联聊天，请在 Codex 中先处理关联聊天后重试`);
+    }
+    if (/\[-32601\]|method not found|unknown variant.*thread\/(delete|archive)/i.test(raw)) {
+      return new Error(`当前 Codex CLI 版本过旧，不支持${label}会话，请升级 Codex CLI${action === "delete" ? " 或改用归档" : ""}`);
+    }
+    const cleaned = raw.replace(/^RPC\s+thread\/(?:delete|archive)\s+failed\s*(?:\[-?\d+\]:\s*)?/i, "").trim();
+    return new Error(cleaned ? `${label}失败：${cleaned}` : `${label}失败`);
+  }
+
+  private cleanupLocalThreadRefs(threadId: string): void {
+    this.cachedLoadedIds?.delete(threadId);
+    for (const read of this.monitorReads) read.removed.add(threadId);
+    this.state.remove(threadId);
+    if (this.cachedRemoteThreads) {
+      this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== threadId);
+    }
+    this.childThreadsByParent.delete(threadId);
+    for (const [p, set] of this.childThreadsByParent) {
+      set.delete(threadId);
+      if (set.size === 0) this.childThreadsByParent.delete(p);
+    }
+  }
+
+  private extractUuidV7CreatedSec(id: string): number | null {
+    const m = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(id.trim());
+    if (!m) return null;
+    const ms = parseInt(m[1] + m[2], 16);
+    return Number.isFinite(ms) && ms > 1_700_000_000_000 ? Math.floor(ms / 1000) : null;
+  }
+
+  private async lifecycleRows(
+    params: Record<string, unknown>,
+    opts?: { maxPages?: number; minCreatedAtSec?: number | null }
+  ): Promise<Record<string, unknown>[]> {
+    const rows: Record<string, unknown>[] = [];
+    const maxPages = opts?.maxPages ?? 30;
+    const minCreatedAtSec = opts?.minCreatedAtSec ?? null;
+    let cursor: string | null = null;
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      const page: { data?: Record<string, unknown>[]; nextCursor?: string | null } = await this.rpc(
+        "thread/list",
+        { limit: 100, ...params, ...(cursor ? { cursor } : {}) },
+        8_000
+      );
+      if (!Array.isArray(page?.data)) throw new Error("Codex 未返回有效会话索引，无法核对会话状态");
+      const batch = page.data;
+      rows.push(...batch);
+      if (minCreatedAtSec !== null && batch.length > 0) {
+        const lastCreated = Number(batch[batch.length - 1]?.createdAt ?? 0);
+        if (lastCreated > 0 && lastCreated < minCreatedAtSec) {
+          break;
+        }
+      }
+      cursor = typeof page?.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
+      if (!cursor) break;
+    }
+    return rows;
+  }
+
+  private async indexedThreads(ids: string[], archived: boolean): Promise<Set<string>> {
+    const found = new Set<string>();
+    for (let i = 0; i < ids.length; i += 100) {
+      const includedThreadIds = ids.slice(i, i + 100);
+      const rows = await this.lifecycleRows({ includedThreadIds, archived, sourceKinds: ALL_THREAD_KINDS, modelProviders: [] });
+      for (const row of rows) found.add(asStr(row.id));
+    }
+    return found;
+  }
+
+  private async threadMissing(threadId: string): Promise<boolean> {
+    try {
+      await this.rpc("thread/read", { threadId, includeTurns: false }, 8_000);
+      return false;
+    } catch (err) {
+      if (err instanceof Error && this.isMissingRolloutError(err.message, threadId)) return true;
+      throw err;
+    }
+  }
+
+  // review 和 guardian 的父 ID 可能只在 rollout 中。传 modelProviders: [] 或 includedThreadIds 会走索引而漏掉父 ID。
+  private async collectCascadeTargets(root: string, includeArchived: boolean): Promise<string[]> {
+    const children = new Map<string, Set<string>>();
+    const active = new Set<string>();
+    const rootCreatedSec = this.extractUuidV7CreatedSec(root);
+    const minCreatedAtSec = rootCreatedSec !== null ? rootCreatedSec - 300 : null;
+    for (const [parent, ids] of this.childThreadsByParent) children.set(parent, new Set(ids));
+    for (const archived of includeArchived ? [false, true] : [false]) {
+      for (const row of await this.lifecycleRows({ archived, sourceKinds: SUBAGENT_KINDS }, { minCreatedAtSec })) {
+        const parent = asStr(row.parentThreadId);
+        const id = asStr(row.id);
+        if (!parent || !id) continue;
+        if (asObj(row.status).type === "active") active.add(id);
+        if (!children.has(parent)) children.set(parent, new Set());
+        children.get(parent)!.add(id);
+      }
+    }
+    const seen = new Set([root]);
+    for (const parent of seen) {
+      for (const child of children.get(parent) ?? []) {
+        const st = this.state.get(child);
+        if (active.has(child) || (st && this.state.hasActiveWork(st))) {
+          throw new Error(`子会话 ${child} 有活动任务或待审批请求`);
+        }
+        seen.add(child);
+      }
+    }
+    seen.delete(root);
+    return [...seen].reverse();
+  }
+
+  private async applyLifecycle(action: "delete" | "archive", threadId: string): Promise<void> {
+    // 由持有写锁的 app-server 在同一次操作中关闭线程并修改存储。先退订会让出写锁。
+    try {
+      await this.rpc(`thread/${action}`, { threadId });
+    } catch (err) {
+      if (!(err instanceof Error && this.isMissingRolloutError(err.message, threadId))) {
+        throw this.translateLifecycleError(action, err);
+      }
+      // 已归档、已删除和索引失步都可能返回 no rollout，以下按目标状态复核。
+    }
+    const [live, archived] = await Promise.all([
+      this.indexedThreads([threadId], false),
+      this.indexedThreads([threadId], true),
+    ]);
+    const confirmed = !live.has(threadId) && (action === "archive"
+      ? archived.has(threadId)
+      : !archived.has(threadId) && await this.threadMissing(threadId));
+    if (!confirmed) {
+      throw new Error(`未能确认${action === "delete" ? "删除" : "归档"}，请刷新会话列表后核对（${threadId}）`);
+    }
+    this.cleanupLocalThreadRefs(threadId);
+  }
+
+  private async changeThreadTree(action: "delete" | "archive", threadId: string) {
+    const children = await this.collectCascadeTargets(threadId, action === "delete");
+    await this.applyLifecycle(action, threadId);
+    const desktopWarning = await syncDesktopCatalog(threadId, action, () => this.ledger.recentForThread(threadId, 1).length > 0);
+    // 只处理已确认的派生关系。独立分叉及用户保存的附加聊天由 Codex 自己检查。
+    const failures: string[] = [];
+    for (const id of children) {
+      try {
+        await this.withThreadLock(id, async () => {
+          const st = this.state.get(id);
+          if (st && this.state.hasActiveWork(st)) throw new Error("仍有活动任务");
+          await this.applyLifecycle(action, id);
+        });
+      } catch (err) {
+        failures.push(`${id} ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (failures.length) {
+      throw new Error(`主会话已${action === "delete" ? "删除" : "归档"}，${failures.length} 个子会话未确认完成。 ${failures.join("，")}`);
+    }
+    return { children, desktopWarning };
+  }
+
+  // 历史记录没有本次用户删除授权。仅对明确来自插件、父会话已归档或确认不存在的子会话做可恢复归档。
+  async reconcileOrphanSubthreads(): Promise<{ archived: string[] }> {
+    if (this.orphanReconcileInFlight) return this.orphanReconcileInFlight;
+    if (!this.client.isRunning()) return { archived: [] };
+    this.orphanReconcileInFlight = this.archiveHistoricalSubthreads();
+    try {
+      const result = await this.orphanReconcileInFlight;
+      this.orphanReconcileDone = true;
+      return result;
+    } finally {
+      this.orphanReconcileInFlight = null;
+    }
+  }
+
+  private async archiveHistoricalSubthreads(): Promise<{ archived: string[] }> {
+    const archived: string[] = [];
+    const rows = await this.lifecycleRows({ archived: false, sourceKinds: SUBAGENT_KINDS });
+    const candidates = rows.filter((row) => {
+      const parent = asStr(row.parentThreadId);
+      const id = asStr(row.id);
+      return id && parent && parent !== id && ["hip-agy-codex", "agy-codex-control"].includes(asStr(row.originator))
+        && asStr(asObj(row.status).type) === "notLoaded";
+    });
+    const parents = [...new Set(candidates.map((row) => asStr(row.parentThreadId)))];
+    const live = await this.indexedThreads(parents, false);
+    const inactive = parents.filter((id) => !live.has(id));
+    const archivedParents = await this.indexedThreads(inactive, true);
+    for (const row of candidates) {
+      const id = asStr(row.id);
+      const parent = asStr(row.parentThreadId);
+      if (live.has(parent)) continue;
+      try {
+        await this.withThreadLock(id, async () => {
+          const parentState = this.state.get(parent);
+          const childState = this.state.get(id);
+          if (parentState && (parentState.loaded || this.state.hasActiveWork(parentState))) return;
+          if (childState && (childState.loaded || this.state.hasActiveWork(childState))) return;
+          if (!archivedParents.has(parent) && !(await this.threadMissing(parent))) return;
+          await this.applyLifecycle("archive", id);
+          archived.push(id);
+        });
+      } catch (err) {
+        console.error("历史子会话归档失败", id, err);
+      }
+    }
+    return { archived };
   }
 
   async manageThread(opts: {
@@ -1396,37 +1860,16 @@ export class CodexBridgeService {
         throw new Error(`线程 ${threadId} 有活动任务或待审批请求，无法执行 ${opts.action}`);
       }
 
-      if (opts.action === "archive") {
-        await this.rpc("thread/archive", { threadId });
-        this.state.remove(threadId);
-        if (this.cachedRemoteThreads) {
-          this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== threadId);
-        }
-        return { ok: true, threadId, archived: true };
-      }
-
-      if (opts.action === "delete") {
-        if (this.client.isRunning()) {
-          try {
-            await this.rpc("thread/unsubscribe", { threadId });
-            this.state.markUnloaded(threadId);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!/not[\s_-]*loaded|not[\s_-]*found|no[\s_-]*such/i.test(msg)) {
-              throw err;
-            }
-            this.state.markUnloaded(threadId);
-          }
-        }
-        await this.rpc("thread/delete", { threadId });
-        this.state.remove(threadId);
-        if (this.cachedRemoteThreads) {
-          this.cachedRemoteThreads = this.cachedRemoteThreads.filter((t) => t.threadId !== threadId);
-        }
-        return { ok: true, threadId, deleted: true };
-      }
-
-      throw new Error(`不支持的会话操作: ${String(opts.action)}`);
+      if (opts.action !== "archive" && opts.action !== "delete") throw new Error(`不支持的会话操作: ${String(opts.action)}`);
+      const { children, desktopWarning } = await this.changeThreadTree(opts.action, threadId);
+      const isDelete = opts.action === "delete";
+      return {
+        ok: true,
+        threadId,
+        ...(isDelete ? { deleted: true } : { archived: true }),
+        ...(children.length ? (isDelete ? { subthreadsDeleted: children } : { subthreadsArchived: children }) : {}),
+        ...(desktopWarning ? { desktopWarning } : {}),
+      };
     });
   }
 
@@ -1575,7 +2018,7 @@ export class CodexBridgeService {
     const statsByThread = new Map(fullUsage.byThread.map((t) => [t.threadId, t]));
     const scopedStatsByThread = new Map(usage.byThread.map((t) => [t.threadId, t]));
 
-    const loadedSet = new Set<string>();
+    let loadedSet = new Set<string>();
     let listSucceeded = false;
     let remoteThreads: Array<Record<string, unknown>> = [];
     let discoveredRemote: Array<Record<string, unknown>> = [];
@@ -1598,14 +2041,14 @@ export class CodexBridgeService {
           ...(extra?.includedThreadIds?.length ? { includedThreadIds: extra.includedThreadIds } : {}),
           archived: false,
           sortKey: "updated_at",
-        }).catch(() => null);
-        if (!res || !Array.isArray(res.data)) return null;
+        });
+        // 主列表失败时保留面板原内容，不能当成空列表。
+        if (!Array.isArray(res?.data)) throw new Error("Codex 未返回会话列表");
         return { data: res.data, nextCursor: typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : null };
       };
 
       const fetchPagedForScope = async (cwdParam?: string | null) => {
         const first = await fetchPage(cwdParam, null);
-        if (!first) return null;
         const rows = [...first.data];
         if (!opts?.pluginOnly || pluginCandidateIds.size === 0 || !first.nextCursor) {
           return rows;
@@ -1636,7 +2079,10 @@ export class CodexBridgeService {
         let directSupported = false;
         for (let i = 0; i < missing.length && matched.size < targetCount; i += 100) {
           const chunk = missing.slice(i, i + 100);
-          const direct = await fetchPage(cwdParam, null, { limit: chunk.length, includedThreadIds: chunk });
+          const direct = await fetchPage(cwdParam, null, { limit: chunk.length, includedThreadIds: chunk }).catch((err) => {
+            console.error("按 ID 补查会话失败，切换到游标分页", err);
+            return null;
+          });
           if (!direct) {
             directSupported = false;
             break;
@@ -1655,37 +2101,43 @@ export class CodexBridgeService {
         let cursor: string | null = first.nextCursor;
         for (let page = 1; page < 10 && cursor && matched.size < targetCount; page++) {
           const next = await fetchPage(cwdParam, cursor, { limit: 50 });
-          if (!next) break;
           addRows(next.data);
           cursor = next.nextCursor;
         }
         return rows;
       };
 
-      const [loadedRes, listRows] = await Promise.all([
-        this.rpc<{ data?: unknown[] }>("thread/loaded/list", {}).catch(() => ({ data: [] })),
-        fetchPagedForScope(filterCwd),
-      ]);
-      if (Array.isArray(loadedRes.data)) {
-        for (const id of loadedRes.data) {
-          if (typeof id === "string" && id.trim()) loadedSet.add(id.trim());
-        }
-      }
-      listSucceeded = listRows !== null;
-      remoteThreads = listRows ?? [];
-      discoveredRemote = remoteThreads;
-      // Windows 盘符大小写差异或仅按项目名筛选时，回退拉取再本地精确匹配
-      if (listSucceeded && filterCwd && remoteThreads.length === 0 && process.platform === "win32") {
-        const broader = await fetchPagedForScope(null);
-        if (broader === null) {
-          listSucceeded = false;
-        } else {
+      const read = { removed: new Set<string>(), unloaded: new Set<string>() };
+      this.monitorReads.add(read);
+      try {
+        const [loadedRes, listRows] = await Promise.all([
+          this.loadedThreadIds(),
+          fetchPagedForScope(filterCwd),
+        ]);
+        loadedSet = loadedRes;
+        listSucceeded = true;
+        remoteThreads = listRows;
+        discoveredRemote = remoteThreads;
+        // Windows 盘符大小写差异或仅按项目名筛选时，回退拉取再本地精确匹配
+        if (filterCwd && remoteThreads.length === 0 && process.platform === "win32") {
+          const broader = await fetchPagedForScope(null);
           discoveredRemote = broader;
           remoteThreads = broader.filter((row) =>
             matchesScope({ cwd: asStr(row.cwd), project: extractProjectName(asStr(row.cwd)) }, filterProject, filterCwd)
           );
         }
+      } finally {
+        this.monitorReads.delete(read);
       }
+      const { removed, unloaded } = read;
+      for (const id of unloaded) loadedSet.delete(id);
+      // 两个 RPC 和分页不共享快照，不能让任一旧结果把已移除的会话写回快速缓存。
+      if (removed.size) {
+        for (const id of removed) loadedSet.delete(id);
+        remoteThreads = remoteThreads.filter((row) => !removed.has(asStr(row.id)));
+        discoveredRemote = discoveredRemote.filter((row) => !removed.has(asStr(row.id)));
+      }
+      this.cachedLoadedIds = loadedSet;
     }
 
     const merged = new Map<
@@ -1722,8 +2174,8 @@ export class CodexBridgeService {
         continue;
       }
       const updatedSec = typeof row.updatedAt === "number" ? row.updatedAt * 1000 : 0;
-      const loaded = loadedSet.has(id) || Boolean(st?.loaded);
       const active = Boolean(st && this.state.hasActiveWork(st));
+      const loaded = active || loadedSet.has(id);
       const statusObj = asObj(row.status);
       const rawStatus = st?.status && st.status !== "idle" ? st.status : asStr(statusObj.type) || asStr(row.status) || "idle";
       const effort = st?.effort || stat?.effort || asStr(row.reasoningEffort) || asStr(row.effort) || "";
@@ -1749,6 +2201,8 @@ export class CodexBridgeService {
 
     for (const st of this.state.listTracked()) {
       if (merged.has(st.threadId)) continue;
+      // Desktop 的变更不会跨 stdio 推送。断开连接时也不能用已卸载的旧回复重建列表行。
+      if (!loadedSet.has(st.threadId) && !this.state.hasActiveWork(st)) continue;
       const stat = statsByThread.get(st.threadId);
       const effCwd = st.cwd || stat?.cwd || "";
       const effProj = stat?.project || extractProjectName(effCwd);
@@ -1763,7 +2217,7 @@ export class CodexBridgeService {
         cwd: effCwd,
         model: st.model || stat?.model || "",
         ...(effort ? { effort } : {}),
-        loaded: st.loaded || loadedSet.has(st.threadId),
+        loaded: this.state.hasActiveWork(st) || loadedSet.has(st.threadId),
         active: this.state.hasActiveWork(st),
         status: st.status,
         turns: stat?.turns ?? 0,
@@ -1928,7 +2382,7 @@ export class CodexBridgeService {
       merged.set(prev.threadId, {
         ...prev,
         ...(effort ? { effort } : {}),
-        loaded: st ? st.loaded : prev.loaded,
+        loaded: Boolean(this.cachedLoadedIds?.has(prev.threadId) || (st && this.state.hasActiveWork(st))),
         active: st ? this.state.hasActiveWork(st) : false,
         status: st?.status || prev.status,
         turns: stat?.turns ?? 0,
@@ -1942,7 +2396,9 @@ export class CodexBridgeService {
     }
 
     for (const st of this.state.listTracked()) {
-      if (merged.has(st.threadId)) continue;
+      const active = this.state.hasActiveWork(st);
+      const loaded = active || (this.cachedLoadedIds?.has(st.threadId) ?? st.loaded);
+      if (merged.has(st.threadId) || !loaded) continue;
       const stat = statsByThread.get(st.threadId);
       const effCwd = st.cwd || stat?.cwd || "";
       const effProj = stat?.project || extractProjectName(effCwd);
@@ -1955,8 +2411,8 @@ export class CodexBridgeService {
         cwd: effCwd,
         model: st.model || stat?.model || "",
         ...(effort ? { effort } : {}),
-        loaded: st.loaded,
-        active: this.state.hasActiveWork(st),
+        loaded,
+        active,
         status: st.status,
         turns: stat?.turns ?? 0,
         totalTokens: stat?.totalTokens ?? st.tokenUsage?.total ?? 0,

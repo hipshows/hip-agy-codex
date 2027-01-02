@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { MonitorSequence } from "./monitor-sequence.js";
 
 interface CompactModelInfo {
   id: string;
@@ -221,8 +222,6 @@ interface DropdownOption {
 
 const EYE_OPEN_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
 const EYE_OFF_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
-const COPY_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
-const CHECK_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 
 class FlexokiDropdown {
   private root: HTMLElement;
@@ -501,8 +500,7 @@ let paneProjectFilter: ProjectOption | "__all__" | null = null;
 let paneScopeSeq = 0;
 let activeUsageRange: "today" | "7d" | "30d" | "all" = "today";
 let usageRangeSeq = 0;
-let monitorReqSeq = 0;
-let lastAppliedMonitorSeq = 0;
+const monitorSequence = new MonitorSequence();
 let clearUsageArmed = false;
 let clearUsageTimer: ReturnType<typeof setTimeout> | null = null;
 let ctxTargetThread: MonitorThreadItem | null = null;
@@ -545,8 +543,9 @@ const PANE_QUOTA_SYNC_MS = 60_000;
 const threadRecentOverrides = new Map<string, { turns: number; updatedAt: number; records: TurnMetricRecord[] }>();
 const flashTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
 
-function showFlash(el: HTMLElement, msg: string, isErr = false) {
+function showFlash(el: HTMLElement, msg: string, isErr = false, fullTitle?: string) {
   el.textContent = msg;
+  el.title = fullTitle ?? (isErr ? msg : "");
   el.className = `flash-tip show${isErr ? " err" : ""}`;
   const prev = flashTimers.get(el);
   if (prev) clearTimeout(prev);
@@ -554,7 +553,7 @@ function showFlash(el: HTMLElement, msg: string, isErr = false) {
     el,
     setTimeout(() => {
       el.classList.remove("show");
-    }, isErr ? 3000 : 1600)
+    }, isErr ? 4200 : 1600)
   );
 }
 
@@ -949,12 +948,6 @@ function resetClearUsageArm() {
   btnClearUsage.classList.remove("confirm");
 }
 
-function canApplyMonitorSeq(reqSeq: number): boolean {
-  if (reqSeq < lastAppliedMonitorSeq) return false;
-  lastAppliedMonitorSeq = reqSeq;
-  return true;
-}
-
 for (const btn of usageRangeButtons) {
   btn.addEventListener("click", () => {
     const r = btn.dataset.urange;
@@ -991,7 +984,7 @@ btnClearUsage.addEventListener("click", (e) => {
 async function clearUsageLedger() {
   btnClearUsage.disabled = true;
   const reqUsageSeq = ++usageRangeSeq;
-  const monSeq = ++monitorReqSeq;
+  const monSeq = monitorSequence.next();
   try {
     const res = await app.callServerTool({
       name: "app_clear_usage",
@@ -1004,7 +997,7 @@ async function clearUsageLedger() {
     }
     threadRecentOverrides.clear();
     threadTurnsSeq += 1;
-    if (reqUsageSeq === usageRangeSeq && sc.monitor && canApplyMonitorSeq(monSeq)) {
+    if (reqUsageSeq === usageRangeSeq && sc.monitor && monitorSequence.accept(monSeq)) {
       renderMonitor(sc.monitor);
     } else if (reqUsageSeq === usageRangeSeq) {
       await refreshMonitorOnly();
@@ -1254,22 +1247,13 @@ async function copyThreadIdWithFeedback(threadId: string, btn?: HTMLElement) {
     return;
   }
   showFlash(flashEl, "已复制 ID");
-  if (btn) {
-    if (btn.classList.contains("copy-id-btn")) {
-      btn.classList.add("copied");
-      btn.innerHTML = CHECK_SVG;
-      setTimeout(() => {
-        btn.classList.remove("copied");
-        btn.innerHTML = COPY_SVG;
-      }, 1200);
-    } else if (btn.classList.contains("td-copy-btn")) {
-      btn.classList.add("copied");
-      btn.textContent = "已复制";
-      setTimeout(() => {
-        btn.classList.remove("copied");
-        btn.textContent = "复制 ID";
-      }, 1200);
-    }
+  if (btn?.classList.contains("td-copy-btn")) {
+    btn.classList.add("copied");
+    btn.textContent = "已复制";
+    setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.textContent = "复制 ID";
+    }, 1200);
   }
 }
 
@@ -1406,7 +1390,7 @@ function formatShortEffort(effort?: string | null): string {
 
 function buildThreadRow(
   t: MonitorThreadItem,
-  opts: { inPane: boolean; selectable?: boolean; selected?: boolean; onSelect?: () => void }
+  opts: { index?: number; inPane: boolean; selectable?: boolean; selected?: boolean; onSelect?: () => void }
 ): HTMLDivElement {
   const item = document.createElement("div");
   item.className = `thread-item${opts.selectable ? " pane-thread-row" : ""}${opts.selected ? " selected" : ""}`;
@@ -1419,17 +1403,22 @@ function buildThreadRow(
     openThreadCtxMenu(t, e.clientX, e.clientY, item);
   });
 
+  if (typeof opts.index === "number" && opts.index > 0) {
+    const idxEl = document.createElement("span");
+    idxEl.className = "thread-idx";
+    idxEl.textContent = String(opts.index).padStart(2, "0");
+    item.appendChild(idxEl);
+  }
+
   const main = document.createElement("div");
   main.className = "thread-main";
 
   const top = document.createElement("div");
   top.className = "thread-top";
-  const dot = document.createElement("span");
-  dot.className = `dot ${t.active ? "warn" : t.loaded ? "ok" : ""}`;
   const title = document.createElement("span");
   title.className = "thread-title";
   title.textContent = t.title || t.project || t.threadId.slice(0, 12);
-  top.append(dot, title);
+  top.appendChild(title);
 
   if (t.active) {
     const badge = document.createElement("span");
@@ -1439,24 +1428,49 @@ function buildThreadRow(
   } else if (t.loaded) {
     const badge = document.createElement("span");
     badge.className = "thread-badge lock";
-    badge.textContent = "占用中";
+    badge.textContent = "已加载";
+    badge.title = "插件的 Codex 进程已加载该会话，未检测到运行中的任务";
     top.appendChild(badge);
   }
 
   const sub = document.createElement("div");
   sub.className = "thread-sub";
-  const subParts: string[] = [];
-  if (!opts.inPane && t.project && t.title && t.title !== t.project) subParts.push(t.project);
+  const appendSeg = (cls: string, text: string) => {
+    const sp = document.createElement("span");
+    sp.className = `ts-seg ${cls}`;
+    sp.textContent = text;
+    sub.appendChild(sp);
+  };
+  if (!opts.inPane && t.project && t.title && t.title !== t.project) {
+    appendSeg("ts-proj", t.project);
+  }
   const effShort = formatShortEffort(t.effort);
-  if (t.model) subParts.push(effShort ? `${t.model} ${effShort}` : t.model);
-  else if (effShort) subParts.push(effShort);
-  if (t.turns > 0) subParts.push(`${t.turns}轮`);
+  if (t.model || effShort) {
+    const mSeg = document.createElement("span");
+    mSeg.className = "ts-seg ts-model";
+    if (t.model) {
+      const mName = document.createElement("span");
+      mName.className = "ts-model-name";
+      mName.textContent = t.model;
+      mSeg.appendChild(mName);
+    }
+    if (effShort) {
+      const mEff = document.createElement("span");
+      mEff.className = "ts-eff";
+      mEff.textContent = effShort;
+      mSeg.appendChild(mEff);
+    }
+    sub.appendChild(mSeg);
+  }
+  if (t.turns > 0) appendSeg("ts-turns", `${t.turns}轮`);
   const tokStr = formatTokens(t.totalTokens);
-  if (tokStr) subParts.push(tokStr);
-  if (t.cacheRate !== null) subParts.push(`缓 ${t.cacheRate}%`);
+  if (tokStr) appendSeg("ts-tok", tokStr);
+  if (t.cacheRate !== null) appendSeg("ts-cache", `缓 ${t.cacheRate}%`);
   const rel = formatRelTime(t.updatedAt);
-  if (rel) subParts.push(rel);
-  sub.textContent = subParts.join(" · ") || t.threadId.slice(0, 14);
+  if (rel) appendSeg("ts-time", rel);
+  if (sub.childElementCount === 0) {
+    appendSeg("ts-id", t.threadId.slice(0, 14));
+  }
 
   main.append(top, sub);
 
@@ -1466,34 +1480,7 @@ function buildThreadRow(
     () => populateThreadPopover(elTurnPopover, t)
   );
 
-  const acts = document.createElement("div");
-  acts.className = "thread-acts";
-
-  const btnCopyId = document.createElement("button");
-  btnCopyId.type = "button";
-  btnCopyId.className = "copy-id-btn";
-  btnCopyId.innerHTML = COPY_SVG;
-  btnCopyId.title = "复制对话 ID";
-  btnCopyId.setAttribute("aria-label", "复制对话 ID");
-  btnCopyId.addEventListener("click", (e) => {
-    e.stopPropagation();
-    void copyThreadIdWithFeedback(t.threadId, btnCopyId);
-  });
-
-  const btnMore = document.createElement("button");
-  btnMore.type = "button";
-  btnMore.className = "more-btn";
-  btnMore.textContent = "···";
-  btnMore.title = "更多操作";
-  btnMore.setAttribute("aria-label", "更多操作");
-  btnMore.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const r = btnMore.getBoundingClientRect();
-    openThreadCtxMenu(t, r.right - 144, r.bottom + 4, item);
-  });
-
-  acts.append(btnCopyId, btnMore);
-  item.append(main, acts);
+  item.appendChild(main);
   return item;
 }
 
@@ -1600,7 +1587,7 @@ function populateThreadPopover(container: HTMLElement, t: MonitorThreadItem) {
   if (t.active || t.loaded) {
     const badge = document.createElement("span");
     badge.className = `thread-badge ${t.active ? "run" : "lock"}`;
-    badge.textContent = t.active ? "运行中" : "占用中";
+    badge.textContent = t.active ? "运行中" : "已加载";
     head.appendChild(badge);
   }
   container.appendChild(head);
@@ -1620,13 +1607,13 @@ function populateThreadPopover(container: HTMLElement, t: MonitorThreadItem) {
     grid.appendChild(cell);
   };
 
-  const cacheCls = t.cacheRate !== null ? (t.cacheRate >= 80 ? "ok" : t.cacheRate >= 40 ? "warn" : "muted") : "muted";
+  const cacheCls = t.cacheRate !== null ? (t.cacheRate >= 80 ? "ok" : t.cacheRate >= 40 ? "warn" : "muted") : "empty";
   const effShort = formatShortEffort(t.effort);
   const modelLabel = t.model ? (effShort ? `${t.model} ${effShort}` : t.model) : "";
-  addCell("轮次", t.turns > 0 ? `${t.turns}轮` : "-");
-  addCell("消耗", formatTokens(t.totalTokens) || "0");
+  addCell("轮次", t.turns > 0 ? `${t.turns}轮` : "-", t.turns > 0 ? "" : "empty");
+  addCell("消耗", formatTokens(t.totalTokens) || "0", t.totalTokens > 0 ? "" : "empty");
   addCell("缓存", t.cacheRate !== null ? `${t.cacheRate}%` : "-", cacheCls);
-  addCell("耗时", t.totalDurationMs ? formatDuration(t.totalDurationMs) : "-", "muted");
+  addCell("耗时", t.totalDurationMs ? formatDuration(t.totalDurationMs) : "-", t.totalDurationMs ? "muted" : "empty");
   container.appendChild(grid);
 
   const meta = document.createElement("div");
@@ -1693,13 +1680,13 @@ function populateModelPopover(container: HTMLElement, m: ModelUsageStat) {
     cell.append(ke, ve);
     grid.appendChild(cell);
   };
-  const cacheCls = m.cacheRate !== null ? (m.cacheRate >= 80 ? "ok" : m.cacheRate >= 40 ? "warn" : "muted") : "muted";
-  addCell("输入", formatTokens(m.inputTokens) || "0");
-  addCell("缓存", formatTokens(m.cachedTokens) || "0", cacheCls, m.cacheRate !== null ? { text: `${m.cacheRate}%`, cls: cacheCls } : undefined);
-  addCell("输出", formatTokens(m.outputTokens) || "0");
-  addCell("总消耗", formatTokens(m.totalTokens) || "0");
-  addCell("均首字", formatSec(m.avgTtftMs), "muted");
-  addCell("均速", m.avgTokPerSec !== null ? `${m.avgTokPerSec} tok/s` : "-");
+  const cacheCls = m.cacheRate !== null ? (m.cacheRate >= 80 ? "ok" : m.cacheRate >= 40 ? "warn" : "muted") : "empty";
+  addCell("输入", formatTokens(m.inputTokens) || "0", m.inputTokens > 0 ? "" : "empty");
+  addCell("缓存", formatTokens(m.cachedTokens) || "0", m.cachedTokens > 0 ? cacheCls : "empty", m.cacheRate !== null ? { text: `${m.cacheRate}%`, cls: cacheCls } : undefined);
+  addCell("输出", formatTokens(m.outputTokens) || "0", m.outputTokens > 0 ? "" : "empty");
+  addCell("总消耗", formatTokens(m.totalTokens) || "0", m.totalTokens > 0 ? "" : "empty");
+  addCell("均首字", formatSec(m.avgTtftMs), m.avgTtftMs !== null ? "muted" : "empty");
+  addCell("均速", m.avgTokPerSec !== null ? `${m.avgTokPerSec} tok/s` : "-", m.avgTokPerSec !== null ? "" : "empty");
   container.appendChild(grid);
 }
 
@@ -1769,18 +1756,18 @@ function populateTurnDetailContainer(
     grid.appendChild(cell);
   };
 
-  const cacheCls = r.cacheRate !== null ? (r.cacheRate >= 80 ? "ok" : r.cacheRate >= 40 ? "warn" : "muted") : "muted";
-  addCell("输入", formatTokens(r.inputTokens) || "0");
+  const cacheCls = r.cacheRate !== null ? (r.cacheRate >= 80 ? "ok" : r.cacheRate >= 40 ? "warn" : "muted") : "empty";
+  addCell("输入", formatTokens(r.inputTokens) || "0", r.inputTokens > 0 ? "" : "empty");
   addCell(
     "缓存",
     formatTokens(r.cachedTokens) || "0",
-    cacheCls,
+    r.cachedTokens > 0 ? cacheCls : "empty",
     r.cacheRate !== null ? { text: `${r.cacheRate}%`, cls: cacheCls } : undefined
   );
-  addCell("输出", formatTokens(r.outputTokens) || "0");
-  addCell("耗时", formatDuration(r.durationMs));
-  addCell("首字", formatSec(r.ttftMs), "muted");
-  addCell("速度", r.tokPerSec !== null ? `${r.tokPerSec} tok/s` : "-");
+  addCell("输出", formatTokens(r.outputTokens) || "0", r.outputTokens > 0 ? "" : "empty");
+  addCell("耗时", formatDuration(r.durationMs), r.durationMs > 0 ? "" : "empty");
+  addCell("首字", formatSec(r.ttftMs), r.ttftMs !== null ? "muted" : "empty");
+  addCell("速度", r.tokPerSec !== null ? `${r.tokPerSec} tok/s` : "-", r.tokPerSec !== null ? "" : "empty");
 
   container.append(head, grid);
 
@@ -1880,9 +1867,10 @@ function renderPaneTurns(mon: MonitorState) {
   } else {
     const tbl = document.createElement("table");
     tbl.className = "m-table";
-    tbl.innerHTML = `<thead><tr><th>时间</th><th>模型</th><th class="num col-p4">首字</th><th class="num col-p2">耗时</th><th class="num">缓存</th><th class="num col-p3">速度</th><th class="num">消耗</th></tr></thead>`;
+    tbl.innerHTML = `<thead><tr><th class="col-idx">#</th><th>时间</th><th>模型</th><th class="num col-p4">首字</th><th class="num col-p2">耗时</th><th class="num">缓存</th><th class="num col-p3">速度</th><th class="num">消耗</th></tr></thead>`;
     const tbody = document.createElement("tbody");
-    for (const r of visibleTurns) {
+    for (let idx = 0; idx < visibleTurns.length; idx++) {
+      const r = visibleTurns[idx];
       const rKey = turnRecordKey(r);
       const isExpanded = expandedTurnKey === rKey;
       const tr = document.createElement("tr");
@@ -1898,9 +1886,13 @@ function renderPaneTurns(mon: MonitorState) {
         if (lastMonitor) renderPaneTurns(normalizePaneMonitorScope(lastMonitor));
       });
 
+      const tdIdx = document.createElement("td");
+      tdIdx.className = "col-idx";
+      tdIdx.textContent = String(idx + 1);
+
       const fullTime = formatClockTime(r.ts);
       const tdTime = document.createElement("td");
-      tdTime.className = "muted";
+      tdTime.className = "col-time muted";
       const spFull = document.createElement("span");
       spFull.className = "time-full";
       spFull.textContent = fullTime;
@@ -1926,34 +1918,37 @@ function renderPaneTurns(mon: MonitorState) {
       }
       tdModel.appendChild(mWrap);
 
+      const ttftText = formatSec(r.ttftMs);
       const tdTtft = document.createElement("td");
-      tdTtft.className = "num muted col-p4";
-      tdTtft.textContent = formatSec(r.ttftMs);
+      tdTtft.className = `num ${ttftText === "-" ? "empty-val" : "muted"} col-p4`;
+      tdTtft.textContent = ttftText;
 
+      const durText = formatDuration(r.durationMs);
       const tdDur = document.createElement("td");
-      tdDur.className = "num muted col-p2";
-      tdDur.textContent = formatDuration(r.durationMs);
+      tdDur.className = `num ${durText === "-" ? "empty-val" : "muted"} col-p2`;
+      tdDur.textContent = durText;
 
       const tdCache = document.createElement("td");
-      tdCache.className = `num${r.cacheRate !== null ? (r.cacheRate >= 80 ? " cache-hi" : r.cacheRate >= 40 ? " cache-mid" : " muted") : " muted"}`;
+      tdCache.className = `num${r.cacheRate !== null ? (r.cacheRate >= 80 ? " cache-hi" : r.cacheRate >= 40 ? " cache-mid" : " muted") : " empty-val"}`;
       tdCache.textContent = r.cacheRate !== null ? `${r.cacheRate}%` : "-";
 
       const tdSpeed = document.createElement("td");
-      tdSpeed.className = "num col-p3";
+      tdSpeed.className = `num ${r.tokPerSec !== null ? "muted" : "empty-val"} col-p3`;
       tdSpeed.textContent = r.tokPerSec !== null ? `${r.tokPerSec} tok/s` : "-";
 
+      const tokText = formatTokens(r.totalTokens) || "0";
       const tdTok = document.createElement("td");
-      tdTok.className = "num muted";
-      tdTok.textContent = formatTokens(r.totalTokens) || "0";
+      tdTok.className = `num ${r.totalTokens > 0 ? "val-primary" : "empty-val"}`;
+      tdTok.textContent = tokText;
 
-      tr.append(tdTime, tdModel, tdTtft, tdDur, tdCache, tdSpeed, tdTok);
+      tr.append(tdIdx, tdTime, tdModel, tdTtft, tdDur, tdCache, tdSpeed, tdTok);
       tbody.appendChild(tr);
 
       if (isExpanded) {
         const dTr = document.createElement("tr");
         dTr.className = "turn-detail-row";
         const dTd = document.createElement("td");
-        dTd.colSpan = 7;
+        dTd.colSpan = 8;
         const card = document.createElement("div");
         card.className = "turn-detail-card";
         populateTurnDetailContainer(card, r, { interactive: true });
@@ -2046,9 +2041,11 @@ function renderPaneThreads(mon: MonitorState) {
   elPaneThreadsScroll.innerHTML = "";
   if (mon.threads.length > 0) {
     elPaneThreadsSection.classList.remove("empty-threads");
-    for (const t of mon.threads) {
+    for (let idx = 0; idx < mon.threads.length; idx++) {
+      const t = mon.threads[idx];
       elPaneThreadsScroll.appendChild(
         buildThreadRow(t, {
+          index: idx + 1,
           inPane: true,
           selectable: true,
           selected: selectedPaneThreadId === t.threadId,
@@ -2131,11 +2128,11 @@ function renderGlobalUsage(mon: MonitorState) {
       tdTurns.textContent = String(m.turns);
 
       const tdCache = document.createElement("td");
-      tdCache.className = `num${m.cacheRate !== null ? (m.cacheRate >= 80 ? " cache-hi" : m.cacheRate >= 40 ? " cache-mid" : " muted") : " muted"}`;
+      tdCache.className = `num${m.cacheRate !== null ? (m.cacheRate >= 80 ? " cache-hi" : m.cacheRate >= 40 ? " cache-mid" : " muted") : " empty-val"}`;
       tdCache.textContent = m.cacheRate !== null ? `${m.cacheRate}%` : "-";
 
       const tdTotal = document.createElement("td");
-      tdTotal.className = "num";
+      tdTotal.className = `num ${m.totalTokens > 0 ? "val-primary" : "empty-val"}`;
       tdTotal.textContent = formatTokens(m.totalTokens) || "0";
 
       tr.append(tdModel, tdTurns, tdCache, tdTotal);
@@ -2153,8 +2150,8 @@ function renderGlobalUsage(mon: MonitorState) {
   if (pluginThreads.length === 0) {
     elUsageThreadsList.innerHTML = `<div class="m-empty">暂无会话</div>`;
   } else {
-    for (const t of pluginThreads) {
-      elUsageThreadsList.appendChild(buildThreadRow(t, { inPane: false }));
+    for (let idx = 0; idx < pluginThreads.length; idx++) {
+      elUsageThreadsList.appendChild(buildThreadRow(pluginThreads[idx], { index: idx + 1, inPane: false }));
     }
   }
 }
@@ -2255,7 +2252,7 @@ async function pollPaneMonitorSilent() {
     stopPaneAutoRefresh();
     return;
   }
-  if (inFlightRefresh || inFlightPanePoll || isPaneInteractionBusy()) {
+  if (monitorSequence.busy || inFlightRefresh || inFlightPanePoll || isPaneInteractionBusy()) {
     schedulePaneAutoRefresh();
     return;
   }
@@ -2272,7 +2269,7 @@ async function pollPaneMonitorSilent() {
   const run = (async () => {
     try {
       const scopeSeq = paneScopeSeq;
-      const monSeq = ++monitorReqSeq;
+      const monSeq = monitorSequence.next();
       const res = await app.callServerTool({
         name: "app_get_monitor",
         arguments: {
@@ -2286,7 +2283,7 @@ async function pollPaneMonitorSilent() {
       if (scopeSeq !== paneScopeSeq || surfaceMode !== "pane" || activePaneTab !== "main" ||
           document.visibilityState !== "visible" || isPaneInteractionBusy()) return;
       const sc = res.structuredContent as unknown as MonitorState | undefined;
-      if (res.isError || !sc?.usage || !canApplyMonitorSeq(monSeq)) return;
+      if (res.isError || !sc?.usage || !monitorSequence.accept(monSeq)) return;
       lastMonitor = sc;
       renderPaneMonitorQuota(sc);
       renderPaneMonitor(sc);
@@ -2329,7 +2326,7 @@ async function refreshMonitorOnly(): Promise<boolean> {
   try {
     const scopeSeq = paneScopeSeq;
     const reqUsageSeq = usageRangeSeq;
-    const monSeq = ++monitorReqSeq;
+    const monSeq = monitorSequence.next();
     const isPane = surfaceMode === "pane";
     const res = await app.callServerTool({
       name: "app_get_monitor",
@@ -2344,7 +2341,7 @@ async function refreshMonitorOnly(): Promise<boolean> {
     if (res.isError || !sc?.usage) {
       throw new Error("未返回监控数据");
     }
-    if (canApplyMonitorSeq(monSeq)) {
+    if (monitorSequence.accept(monSeq)) {
       if (isPane) renderPaneMonitorQuota(sc);
       renderMonitor(sc);
     }
@@ -2375,48 +2372,77 @@ async function saveQuickPatch(patch: Partial<CodexControlConfig>) {
   }
 }
 
-async function runThreadAction(action: "close" | "archive" | "delete", threadId?: string, btn?: HTMLButtonElement) {
-  if (btn) btn.disabled = true;
+function extractToolErrorMessage(
+  sc: { error?: string } | undefined,
+  content: unknown,
+  fallback: string
+): string {
+  if (typeof sc?.error === "string" && sc.error.trim()) return sc.error.trim();
+  if (Array.isArray(content) && content[0] && typeof content[0] === "object" && "text" in content[0]) {
+    const raw = String((content[0] as { text?: unknown }).text ?? "").trim();
+    if (raw.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw) as { error?: unknown };
+        if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
+      } catch {
+        /* 非 JSON 文本直接回退原串 */
+      }
+    }
+    if (raw) return raw;
+  }
+  return fallback;
+}
+
+async function runThreadAction(action: "close" | "archive" | "delete", threadId: string) {
+  const monSeq = monitorSequence.beginAction(threadId);
+  if (monSeq === null) return;
   const label = action === "close" ? "释放" : action === "archive" ? "归档" : "删除";
   const isPane = surfaceMode === "pane";
   const targetFlash = isPane ? elPaneFlash : elUsageFlash;
   try {
     const scopeSeq = paneScopeSeq;
     const reqUsageSeq = usageRangeSeq;
-    const monSeq = ++monitorReqSeq;
+    let useSnapshot = false;
     const res = await app.callServerTool({
       name: "app_manage_thread",
       arguments: {
         action,
-        ...(threadId ? { threadId } : {}),
+        threadId,
         includeRecent: isPane,
         ...(isPane ? { activeThreadsOnly: true, ...getPaneScopeArgs() } : getGlobalMonitorArgs()),
       },
+    }).finally(() => {
+      useSnapshot = monitorSequence.finishAction(threadId, monSeq);
     });
-    const sc = res.structuredContent as { ok?: boolean; monitor?: MonitorState; closed?: string[]; error?: string } | undefined;
+    const sc = res.structuredContent as {
+      ok?: boolean; monitor?: MonitorState; error?: string; desktopWarning?: string;
+    } | undefined;
     if (res.isError || !sc?.ok) {
-      const errText =
-        sc?.error ||
-        (Array.isArray(res.content) && res.content[0] && "text" in res.content[0] ? String(res.content[0].text) : `${label}失败`);
-      showFlash(targetFlash, errText.slice(0, 32), true);
+      const errText = extractToolErrorMessage(sc, res.content, `${label}失败`);
+      const displayMsg = errText.length > 64 ? `${errText.slice(0, 64)}…` : errText;
+      // 级联可能只有子会话处理失败，按当前范围重新读取主会话状态。
+      await refreshMonitorOnly();
+      showFlash(targetFlash, displayMsg, true, errText);
       return;
     }
-    if (isPane ? scopeSeq !== paneScopeSeq : reqUsageSeq !== usageRangeSeq) return;
-    if (sc.monitor && canApplyMonitorSeq(monSeq)) {
+    if (action !== "close") {
+      threadRecentOverrides.delete(threadId);
+      if (selectedPaneThreadId === threadId) ++threadTurnsSeq;
+    }
+    const sameScope = isPane ? scopeSeq === paneScopeSeq : reqUsageSeq === usageRangeSeq;
+    if (sameScope && sc.monitor && useSnapshot) {
       renderMonitor(sc.monitor);
-    } else if (!sc.monitor) {
+    } else {
       await refreshMonitorOnly();
     }
-    if (action === "close" && !threadId) {
-      const count = Array.isArray(sc.closed) ? sc.closed.length : 0;
-      showFlash(targetFlash, count > 0 ? `已释放 ${count} 个` : "无空闲占用");
+    if (sc.desktopWarning) {
+      showFlash(targetFlash, `已${label}，${sc.desktopWarning}`);
     } else {
       showFlash(targetFlash, `已${label}`);
     }
-  } catch {
-    showFlash(targetFlash, `${label}失败`, true);
-  } finally {
-    if (btn) btn.disabled = false;
+  } catch (err) {
+    await refreshMonitorOnly();
+    showFlash(targetFlash, err instanceof Error ? err.message : `${label}失败`, true);
   }
 }
 
@@ -2684,7 +2710,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   lastPaneQuotaSig = "";
   lastQuota = state.account?.quota ?? null;
 
-  const pluginVer = state.pluginVersion || "0.1.7";
+  const pluginVer = state.pluginVersion || "0.1.8";
   elPluginVer.textContent = pluginVer;
   elPaneVer.textContent = pluginVer;
   if (!btnApplyUpdate.dataset.version) {
@@ -2857,7 +2883,7 @@ function renderState(state: PanelState, opts?: { preserveDirtyForm?: boolean; co
   }
 }
 
-const app = new App({ name: "hip-agy-codex", version: "0.1.7" }, {});
+const app = new App({ name: "hip-agy-codex", version: "0.1.8" }, {});
 
 function inferThemeFromColor(colorStr?: string): "dark" | "light" | null {
   if (!colorStr) return null;
@@ -2933,7 +2959,7 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
     try {
       const scopeSeq = paneScopeSeq;
       const reqUsageSeq = usageRangeSeq;
-      const monSeq = ++monitorReqSeq;
+      const monSeq = monitorSequence.next();
       const isPane = surfaceMode === "pane";
       const res = await app.callServerTool({
         name: "app_get_settings",
@@ -2948,7 +2974,7 @@ async function refreshFromServer(opts?: { silent?: boolean }) {
       lastFullQuotaSyncAt = lastPanePollAt;
       const sc = res.structuredContent as unknown as PanelState | undefined;
       if (sc && sc.config) {
-        if ((isPane ? scopeSeq !== paneScopeSeq : reqUsageSeq !== usageRangeSeq) || !canApplyMonitorSeq(monSeq)) {
+        if ((isPane ? scopeSeq !== paneScopeSeq : reqUsageSeq !== usageRangeSeq) || !monitorSequence.accept(monSeq)) {
           delete sc.monitor;
         }
         const configStale = configMutationSeq !== startSeq;

@@ -344,6 +344,107 @@ export class UsageLedger {
     return this.recentFiltered({ threadIds, limit });
   }
 
+  updateTurnUsage(
+    match: { threadId: string; turnId: string; ts: number },
+    patch: {
+      inputTokens: number;
+      cachedTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      ttftMs?: number | null;
+      genMs?: number;
+    }
+  ): TurnMetricRecord | null {
+    const applyPatch = (r: TurnMetricRecord): TurnMetricRecord => {
+      const effGenMs = typeof patch.genMs === "number" && patch.genMs > 0 ? patch.genMs : r.genMs;
+      const effTtftMs =
+        typeof patch.ttftMs === "number" && Number.isFinite(patch.ttftMs) && patch.ttftMs >= 0
+          ? r.ttftMs === null
+            ? Math.round(patch.ttftMs)
+            : Math.min(r.ttftMs, Math.round(patch.ttftMs))
+          : r.ttftMs;
+      return {
+        ...r,
+        ttftMs: effTtftMs,
+        genMs: effGenMs,
+        inputTokens: patch.inputTokens,
+        cachedTokens: patch.cachedTokens,
+        outputTokens: patch.outputTokens,
+        totalTokens: patch.totalTokens,
+        cacheRate: computeCacheRate(patch.cachedTokens, patch.inputTokens),
+        tokPerSec: computeAvgTokPerSec(patch.outputTokens, effGenMs),
+      };
+    };
+    const isTarget = (r: TurnMetricRecord) =>
+      r.threadId === match.threadId && r.turnId === match.turnId && r.ts === match.ts;
+
+    const records = this.ensureLoaded();
+    let updated: TurnMetricRecord | null = null;
+    for (let i = records.length - 1; i >= 0; i--) {
+      if (isTarget(records[i])) {
+        updated = applyPatch(records[i]);
+        records[i] = updated;
+        break;
+      }
+    }
+    if (!updated) return null;
+    if (!this.filePath || !fs.existsSync(this.filePath)) return updated;
+
+    try {
+      const disk = this.readDiskFile();
+      let diskHit = false;
+      for (let i = disk.records.length - 1; i >= 0; i--) {
+        if (isTarget(disk.records[i])) {
+          disk.records[i] = applyPatch(disk.records[i]);
+          diskHit = true;
+          break;
+        }
+      }
+      const toWrite = diskHit ? disk.records : records;
+      const trimmed = toWrite.length > MAX_RECORDS ? toWrite.slice(-MAX_RECORDS) : toWrite;
+      const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      const content = trimmed.map((r) => JSON.stringify(r)).join("\n") + "\n";
+      let renamed = false;
+      try {
+        fs.writeFileSync(tmp, content, "utf8");
+        for (let attempt = 0; attempt < 5; attempt++) {
+          try {
+            fs.renameSync(tmp, this.filePath);
+            renamed = true;
+            break;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < 4) {
+              sleepMs(20 * (attempt + 1));
+              continue;
+            }
+            break;
+          }
+        }
+      } finally {
+        if (!renamed) {
+          try {
+            fs.unlinkSync(tmp);
+          } catch {
+            /* 忽略 */
+          }
+        }
+      }
+      if (renamed) {
+        this.cache = trimmed;
+        this.lineCount = trimmed.length;
+        const after = this.getFileStat();
+        this.lastStatKey = after.statKey;
+        this.lastStatSize = after.size;
+      } else {
+        this.lastStatKey = "";
+      }
+    } catch {
+      this.lastStatKey = "";
+    }
+    return updated;
+  }
+
   clear(): { cleared: number } {
     const cleared = this.ensureLoaded().length;
     if (!this.filePath) {

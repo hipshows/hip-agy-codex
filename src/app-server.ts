@@ -84,7 +84,11 @@ export class CodexAppServerClient {
     this.stdoutChunks = [];
     this.ready = false;
 
-    const inv = await resolveCodexInvocationAsync(["app-server", "--stdio"], binKey || undefined);
+    // 仅影响插件进程。最后一个订阅者离开后立即卸载空闲线程，交还跨进程写锁。
+    const inv = await resolveCodexInvocationAsync(
+      ["app-server", "--stdio", "-c", "thread_unload_delay_secs=0"],
+      binKey || undefined
+    );
     const child = spawn(inv.command, inv.args, {
       stdio: ["pipe", "pipe", "pipe"],
       shell: inv.shell,
@@ -137,7 +141,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "hip-agy-codex",
             title: "hip-agy-codex",
-            version: "0.1.7",
+            version: "0.1.8",
           },
           capabilities: {
             experimentalApi: true,

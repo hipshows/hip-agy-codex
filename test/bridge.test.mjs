@@ -547,9 +547,15 @@ test("state manager enforces strict approval decisions, idempotent turn init, fi
 
 test("bridge service regression checks", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hip-agy-codex-service-"));
+  const oldHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = path.join(tmpDir, "codex-home");
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = oldHome;
+  });
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   await esbuild.build({
-    entryPoints: ["service.ts", "config.ts", "usage-ledger.ts"].map((file) => path.join(rootDir, "src", file)),
+    entryPoints: ["service.ts", "config.ts", "usage-ledger.ts", "ui/monitor-sequence.ts"].map((file) => path.join(rootDir, "src", file)),
     bundle: true,
     platform: "node",
     target: "node20",
@@ -561,6 +567,26 @@ test("bridge service regression checks", async (t) => {
   const { ConfigStore, defaultConfig } = await import(pathToFileURL(path.join(tmpDir, "config.mjs")).href);
   const { UsageLedger } = await import(pathToFileURL(path.join(tmpDir, "usage-ledger.mjs")).href);
   const bridge = (cfg = {}) => new CodexBridgeService({ load: () => ({ ...defaultConfig(), ...cfg }) });
+
+  // 模拟两个持久索引和 thread/read，确保生命周期测试不靠空响应判定成功。
+  function lifecycleStore(svc) {
+    const archived = new Set();
+    return (method, params) => {
+      if (method === "thread/list") {
+        const data = (params.includedThreadIds ?? []).filter((id) => params.archived && archived.has(id)).map((id) => ({ id }));
+        return { data };
+      }
+      const id = params.threadId;
+      if (method === "thread/read") throw new Error(`RPC thread/read failed [-32600]: thread not loaded: ${id}`);
+      if (method === "thread/archive") archived.add(id);
+      if (method === "thread/delete") archived.delete(id);
+      if (method === "thread/unsubscribe") {
+        svc.state.handleNotification("thread/closed", { threadId: id });
+        return { status: "unsubscribed" };
+      }
+      return {};
+    };
+  }
 
   await t.test("stdin errors reject the handshake and disconnect only once", async (t) => {
     const { client, state } = bridge();
@@ -769,12 +795,12 @@ test("bridge service regression checks", async (t) => {
   await t.test("control(close) and manageThread(archive/delete) respect active locks and release idle threads", async () => {
     const svc = bridge();
     const calls = [];
+    const store = lifecycleStore(svc);
     svc.client.isRunning = () => true;
     svc.rpc = async (method, params) => {
       calls.push([method, params]);
       if (method === "thread/loaded/list") return { data: ["idle-a", "busy-b", "remote-c"] };
-      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
-      return {};
+      return store(method, params);
     };
     svc.state.getOrCreate("idle-a", { loaded: true, cwd: rootDir, model: "gpt-6.3-astra" });
     svc.state.markTurnStarting("busy-b", "turn-1");
@@ -789,7 +815,7 @@ test("bridge service regression checks", async (t) => {
     await assert.rejects(() => svc.manageThread({ action: "delete", threadId: "busy-b" }), /活动任务/);
     await svc.manageThread({ action: "delete", threadId: "del-d" });
     assert.equal(svc.state.get("del-d"), undefined);
-    assert.ok(calls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "del-d"));
+    assert.ok(!calls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "del-d"));
     assert.ok(calls.some(([m, p]) => m === "thread/delete" && p.threadId === "del-d"));
 
     svc.state.getOrCreate("arch-e", { loaded: true, cwd: rootDir });
@@ -989,9 +1015,11 @@ test("bridge service regression checks", async (t) => {
       if (method === "thread/start") return { thread: { id: "t-sync", cwd: rootDir }, model: "gpt-6.3-astra" };
       if (method === "thread/resume") return { thread: { id: "t-sync", cwd: rootDir }, model: "gpt-6.3-astra" };
       if (method === "thread/unsubscribe") {
+        if (releaseUnsubscribe) return { status: "notLoaded" };
         await new Promise((r) => {
           releaseUnsubscribe = r;
         });
+        svc.state.handleNotification("thread/closed", { threadId: params.threadId });
         return { status: "unsubscribed" };
       }
       if (method === "review/start") return { turn: { id: "rev-1" }, reviewThreadId: "t-sync" };
@@ -1016,6 +1044,7 @@ test("bridge service regression checks", async (t) => {
     svc.rpc = async (method, params) => {
       calls.push([method, params]);
       if (method === "thread/resume") return { thread: { id: "t-sync", cwd: rootDir }, model: "gpt-6.3-astra" };
+      if (method === "thread/unsubscribe") return { status: "notLoaded" };
       if (method === "review/start") return { turn: { id: "rev-2" }, reviewThreadId: "t-sync" };
       return { turn: { id: `turn-${calls.length}` } };
     };
@@ -1088,7 +1117,7 @@ test("bridge service regression checks", async (t) => {
     assert.equal(resZero.quotaAlert, undefined);
   });
 
-  await t.test("close/resume resets usage baseline, compact holds active lock, delete failure unloads, and thread/deleted cleans up", async () => {
+  await t.test("close/resume resets usage baseline, compact holds active lock, delete failure retains state, and thread/deleted cleans up", async () => {
     const ledgerDir = path.join(tmpDir, "ledger-handoff");
     const svc = new CodexBridgeService(new ConfigStore(ledgerDir));
     svc.client.isRunning = () => true;
@@ -1104,6 +1133,7 @@ test("bridge service regression checks", async (t) => {
     svc.state.handleNotification("turn/completed", { threadId: "t-hand", turn: { id: "turn-1", status: "completed" } });
 
     // 释放给 Codex Desktop，外部累计涨到 203000（本轮仅 3000），回到插件续聊不得把外部 150000 算进本轮
+    svc.rpc = lifecycleStore(svc);
     svc.state.markUnloaded("t-hand");
     svc.state.markTurnStarting("t-hand", "turn-2");
     svc.state.handleNotification("thread/tokenUsage/updated", {
@@ -1120,6 +1150,7 @@ test("bridge service regression checks", async (t) => {
     let releaseCompactRpc;
     svc.state.getOrCreate("t-cmp2", { loaded: true });
     svc.rpc = async (method) => {
+      if (method === "thread/unsubscribe") return { status: "notLoaded" };
       if (method === "thread/compact/start") {
         await new Promise((r) => {
           releaseCompactRpc = r;
@@ -1137,14 +1168,16 @@ test("bridge service regression checks", async (t) => {
     svc.state.handleNotification("turn/completed", { threadId: "t-cmp2", turn: { id: "cmp", status: "completed" } });
     assert.equal(svc.state.hasActiveWork(), false);
 
-    // delete 失败时若 unsubscribe 已成功，本地必须立刻 markUnloaded 避免下次续聊漏 resume
+    // 删除失败且未收到关闭通知时，不得丢弃仍然持有的线程。
     svc.state.getOrCreate("t-del-fail", { loaded: true, cwd: rootDir });
     svc.rpc = async (method) => {
+      if (method === "thread/unsubscribe") return { status: "notLoaded" };
+      if (method === "thread/list") return { data: [] };
       if (method === "thread/delete") throw new Error("delete failed");
       return { status: "unsubscribed" };
     };
     await assert.rejects(() => svc.manageThread({ action: "delete", threadId: "t-del-fail" }), /delete failed/);
-    assert.equal(svc.state.get("t-del-fail").loaded, false);
+    assert.equal(svc.state.get("t-del-fail").loaded, true);
 
     // thread/deleted 通知清理派生子会话
     svc.state.getOrCreate("t-child", { loaded: true });
@@ -1271,6 +1304,7 @@ test("bridge service regression checks", async (t) => {
         return { thread: { id: "t-alpha", cwd: params.cwd }, model: "gpt-6.3-astra", reasoningEffort: "high" };
       }
       if (method === "turn/start") return { turn: { id: "turn-a1" } };
+      if (method === "thread/unsubscribe") return { status: "notLoaded" };
       if (method === "thread/loaded/list") return { data: ["t-alpha"] };
       if (method === "thread/list") {
         listCalls.push(params);
@@ -1512,7 +1546,7 @@ test("bridge service regression checks", async (t) => {
     assert.equal(ledger.summarize().totals.turns, 1);
   });
 
-  await t.test("SKILL.md matches DEFAULT_SKILL_MD, legacy guardrails migrate to concise Chinese, and control(delete) unlocks before deleting while chat preserves multi-turn context", async () => {
+  await t.test("SKILL.md matches DEFAULT_SKILL_MD, legacy guardrails migrate to concise Chinese, and idle chat releases its writer and explicit close respects the selected policy", async () => {
     const cfgMod = await import(pathToFileURL(path.join(tmpDir, "config.mjs")).href);
     const repoSkill = fs
       .readFileSync(path.join(rootDir, "skills", "hip-agy-codex", "SKILL.md"), "utf8")
@@ -1545,8 +1579,9 @@ test("bridge service regression checks", async (t) => {
     migStore.save({ guardrailsText: "保留自定义提示词" });
     assert.equal(migStore.load().guardrailsText, "保留自定义提示词");
 
-    // 单轮 chat 完成后保持热加载，便于多轮复用上下文；由主模型显式调用 control(delete) 先解锁再删除
+    // 轮次结束释放写锁，保留上下文和回复，直到显式删除。
     const svc = new CodexBridgeService(new ConfigStore(path.join(tmpDir, "ctrl-del")));
+    const store = lifecycleStore(svc);
     const calls = [];
     svc.client.isRunning = () => true;
     svc.rpc = async (method, params) => {
@@ -1560,18 +1595,18 @@ test("bridge service regression checks", async (t) => {
         }, 5);
         return { turn: { id: "turn-m1" } };
       }
-      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
-      if (method === "thread/delete") return { ok: true };
-      return {};
+      return store(method, params);
     };
 
     const r1 = await svc.chat({ prompt: "turn 1", waitSeconds: 5 });
     assert.equal(r1.status, "completed");
     assert.equal(r1.reply, "r1");
-    assert.equal(svc.state.get("t-multi").loaded, true);
-    assert.ok(!calls.some(([m]) => m === "thread/unsubscribe" || m === "thread/archive" || m === "thread/delete"));
+    await svc.threadLocks.get("t-multi");
+    assert.equal(svc.state.get("t-multi").loaded, false);
+    assert.equal(svc.state.buildSummary("t-multi").reply, "r1");
+    assert.equal(calls.filter(([m]) => m === "thread/unsubscribe").length, 1);
+    assert.ok(!calls.some(([m]) => m === "thread/archive" || m === "thread/delete"));
 
-    // 主模型确认用完后调用 control(action="delete")：应先 unsubscribe 再 delete 并移除跟踪
     const delRes = await svc.control({ action: "delete", threadId: "t-multi" });
     assert.equal(delRes.ok, true);
     assert.equal(delRes.deleted, true);
@@ -1585,23 +1620,23 @@ test("bridge service regression checks", async (t) => {
     const svcClose = new CodexBridgeService(closeStore);
     const closeCalls = [];
     svcClose.client.isRunning = () => true;
+    const closeStorage = lifecycleStore(svcClose);
     svcClose.rpc = async (method, params) => {
       closeCalls.push([method, params]);
-      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
-      return { ok: true };
+      return closeStorage(method, params);
     };
 
-    // 1) 面板设为 archive：主模型调 control(close) 应先解锁再归档
+    // 归档和删除直接由持锁端处理，避免先退订再抢锁。
     closeStore.save({ closeThreadAction: "archive" });
     svcClose.state.getOrCreate("t-arch", { loaded: true, cwd: rootDir });
     const archClose = await svcClose.control({ action: "close", threadId: "t-arch" });
     assert.equal(archClose.closeAction, "archive");
     assert.deepEqual(archClose.archived, ["t-arch"]);
     assert.equal(svcClose.state.get("t-arch"), undefined);
-    assert.ok(closeCalls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "t-arch"));
+    assert.ok(!closeCalls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "t-arch"));
     assert.ok(closeCalls.some(([m, p]) => m === "thread/archive" && p.threadId === "t-arch"));
 
-    // 2) 面板设为 delete：主模型调 control(close) 应先解锁再删除
+    // 2) 面板设为 delete 时直接删除
     closeCalls.length = 0;
     closeStore.save({ closeThreadAction: "delete" });
     svcClose.state.getOrCreate("t-del", { loaded: true, cwd: rootDir });
@@ -1609,7 +1644,7 @@ test("bridge service regression checks", async (t) => {
     assert.equal(delClose.closeAction, "delete");
     assert.deepEqual(delClose.deleted, ["t-del"]);
     assert.equal(svcClose.state.get("t-del"), undefined);
-    assert.ok(closeCalls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "t-del"));
+    assert.ok(!closeCalls.some(([m, p]) => m === "thread/unsubscribe" && p.threadId === "t-del"));
     assert.ok(closeCalls.some(([m, p]) => m === "thread/delete" && p.threadId === "t-del"));
 
     // 3) 即使面板设为 delete，用户在面板右键手动 manageThread(close) 也只做纯解锁，绝不误删
@@ -1632,18 +1667,699 @@ test("bridge service regression checks", async (t) => {
       /必须显式提供 threadId 或 threadIds/
     );
 
-    // 5) 解锁遇到真实 RPC 超时异常时，必须中止后续 delete/archive 并抛错
+    // 5) 收集派生关系超时必须中止变更，手动释放超时也必须抛错
     closeCalls.length = 0;
     closeStore.save({ closeThreadAction: "delete" });
     svcClose.state.getOrCreate("t-unsub-err", { loaded: true, cwd: rootDir });
     svcClose.rpc = async (method, params) => {
       closeCalls.push([method, params]);
-      if (method === "thread/unsubscribe") throw new Error("RPC timeout");
+      if (method === "thread/unsubscribe" || method === "thread/list") throw new Error("RPC timeout");
       return { ok: true };
     };
+    await assert.rejects(() => svcClose.manageThread({ action: "close", threadId: "t-unsub-err" }), /RPC timeout/);
     await assert.rejects(() => svcClose.control({ action: "close", threadId: "t-unsub-err" }), /RPC timeout/);
     assert.ok(!closeCalls.some(([m]) => m === "thread/delete"));
     await assert.rejects(() => svcClose.control({ action: "delete", threadId: "t-unsub-err" }), /RPC timeout/);
     assert.ok(!closeCalls.some(([m]) => m === "thread/delete"));
+  });
+
+  await t.test("review sub-turn rootTurnId and subAgentReview rollout hydration preserve TTFT, duration, cache, speed, and tokens", async () => {
+    const revDir = path.join(tmpDir, "review-telemetry");
+    fs.mkdirSync(revDir, { recursive: true });
+    const rolloutPath = path.join(revDir, "rollout-sub-review.jsonl");
+    fs.writeFileSync(
+      rolloutPath,
+      [
+        JSON.stringify({ timestamp: "2027-01-02T00:54:15.000Z", type: "session_meta", payload: { id: "sub-rev-1", parent_thread_id: "t-rev-parent" } }),
+        JSON.stringify({ timestamp: "2027-01-02T00:54:16.000Z", type: "turn_context", payload: { turn_id: "rev-child-1", root_turn_id: "rev-root-1" } }),
+        JSON.stringify({ timestamp: "2027-01-02T00:54:17.200Z", type: "response_item", payload: { type: "message", role: "assistant" } }),
+        JSON.stringify({
+          timestamp: "2027-01-02T00:54:20.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: {
+                input_tokens: 10000,
+                cached_input_tokens: 8000,
+                output_tokens: 400,
+                reasoning_output_tokens: 100,
+                total_tokens: 10400,
+              },
+            },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const svc = new CodexBridgeService(new ConfigStore(revDir));
+    svc.client.isRunning = () => true;
+    let fakeNow = 100_000;
+    const origNow = Date.now;
+    Date.now = () => fakeNow;
+    try {
+      svc.rpc = async (method, params) => {
+        if (method === "thread/start") {
+          return { thread: { id: "t-rev-parent", cwd: rootDir }, model: "gpt-6.3-astra", reasoningEffort: "high" };
+        }
+        if (method === "review/start") {
+          setTimeout(() => {
+            svc.state.handleNotification("item/started", {
+              threadId: "t-rev-parent",
+              turnId: "rev-root-1",
+              item: { id: "enter-1", type: "enteredReviewMode", review: "check" },
+            });
+            fakeNow += 400;
+            // 内层子轮次携带不同 turn.id 但共享 rootTurnId，不得覆盖或清零外层计时
+            svc.state.handleNotification("turn/started", {
+              threadId: "t-rev-parent",
+              turn: { id: "rev-child-1", rootTurnId: "rev-root-1", status: "inProgress" },
+            });
+            fakeNow += 1400; // T+1800ms 首包 item/started（无任何 delta 事件）
+            svc.state.handleNotification("item/started", {
+              threadId: "t-rev-parent",
+              turnId: "rev-root-1",
+              item: { id: "msg-json", type: "agentMessage", text: "" },
+            });
+            fakeNow += 2200; // T+4000ms 完成评审退出（无父线程 thread/tokenUsage/updated）
+            svc.state.handleNotification("item/completed", {
+              threadId: "t-rev-parent",
+              turnId: "rev-root-1",
+              item: { id: "exit-1", type: "exitedReviewMode", review: "Full review findings OK" },
+            });
+            svc.state.handleNotification("turn/completed", {
+              threadId: "t-rev-parent",
+              turn: {
+                id: "rev-root-1",
+                rootTurnId: "rev-root-1",
+                status: "completed",
+                durationMs: 4000,
+                items: [{ type: "agentMessage", id: "msg-sum", text: "Summary short" }],
+              },
+            });
+          }, 5);
+          return { reviewThreadId: "t-rev-parent", turn: { id: "rev-root-1", rootTurnId: null } };
+        }
+        if (method === "thread/unsubscribe") return { status: "notLoaded" };
+        if (method === "thread/list" && Array.isArray(params?.sourceKinds) && params.sourceKinds.includes("subAgentReview")) {
+          return {
+            data: [
+              {
+                id: "sub-rev-1",
+                parentThreadId: "t-rev-parent",
+                createdAt: 1798851254,
+                path: rolloutPath,
+              },
+            ],
+          };
+        }
+        return { data: [] };
+      };
+
+      const summary = await svc.review({ target: "custom", instructions: "Block B review", waitSeconds: 5 });
+      assert.equal(summary.status, "completed");
+      // 保留完整 exitedReviewMode 输出而非被 turn/completed 重置成短摘要
+      assert.equal(summary.reply, "Full review findings OK");
+      assert.equal(summary.usage.total, 10400);
+    } finally {
+      Date.now = origNow;
+    }
+
+    const rec = svc.ledger.recentForThread("t-rev-parent", 1)[0];
+    assert.ok(rec, "missing review metric record");
+    assert.equal(rec.durationMs, 4000);
+    assert.equal(rec.ttftMs, 1200); // 子会话 turn_context -> 首条 assistant 响应 = 1200ms (< 父线程 1800ms)
+    assert.equal(rec.inputTokens, 10000);
+    assert.equal(rec.cachedTokens, 8000);
+    assert.equal(rec.outputTokens, 400);
+    assert.equal(rec.totalTokens, 10400);
+    assert.equal(rec.cacheRate, 80);
+    assert.equal(rec.tokPerSec, 100); // 400 outputTokens / 4s = 100 tok/s
+
+    // 验证磁盘持久化文件同样已被原子更新（重启后读取不为 0/-）
+    const reloaded = new UsageLedger(revDir).recentForThread("t-rev-parent", 1)[0];
+    assert.equal(reloaded.totalTokens, 10400);
+    assert.equal(reloaded.ttftMs, 1200);
+    assert.equal(reloaded.durationMs, 4000);
+    assert.equal(reloaded.cacheRate, 80);
+    assert.equal(reloaded.tokPerSec, 100);
+  });
+
+  await t.test("non-streaming tool-first chat captures TTFT on first model item and falls back to server durationMs", () => {
+    const chatDir = path.join(tmpDir, "chat-ttft-fallback");
+    const svc = new CodexBridgeService(new ConfigStore(chatDir));
+    let fakeNow = 200_000;
+    const origNow = Date.now;
+    Date.now = () => fakeNow;
+    try {
+      // 场景 1：无 reasoning/agentMessage delta，模型直接发起工具调用再整块完成 agentMessage
+      svc.state.getOrCreate("t-nodelta", { loaded: true, cwd: rootDir, model: "gpt-6.3-astra", effort: "high" });
+      svc.state.markTurnStarting("t-nodelta", "pending");
+      fakeNow += 50;
+      // pending 占位符升级为真实 turnId 时不得抹除 turnStartedAt
+      svc.state.handleNotification("turn/started", {
+        threadId: "t-nodelta",
+        turn: { id: "turn-nd-1", rootTurnId: "turn-nd-1" },
+      });
+      fakeNow += 850; // T+900ms 模型直接发起命令调用（这就是首包响应时刻）
+      svc.state.handleNotification("item/started", {
+        threadId: "t-nodelta",
+        item: { id: "cmd-nd", type: "commandExecution" },
+      });
+      fakeNow += 5000; // 工具运行 5s
+      svc.state.handleNotification("item/completed", {
+        threadId: "t-nodelta",
+        item: { id: "cmd-nd", type: "commandExecution", command: "git status", exitCode: 0 },
+      });
+      fakeNow += 1100; // T+7000ms 直接 item/completed 返回无 delta
+      svc.state.handleNotification("item/completed", {
+        threadId: "t-nodelta",
+        item: { id: "msg-nd", type: "agentMessage", text: "Done without delta" },
+      });
+      svc.state.handleNotification("thread/tokenUsage/updated", {
+        threadId: "t-nodelta",
+        tokenUsage: {
+          total: { inputTokens: 5000, cachedInputTokens: 4500, outputTokens: 200, reasoningOutputTokens: 0, totalTokens: 5200 },
+          last: { inputTokens: 5000, cachedInputTokens: 4500, outputTokens: 200, reasoningOutputTokens: 0, totalTokens: 5200 },
+        },
+      });
+      svc.state.handleNotification("turn/completed", {
+        threadId: "t-nodelta",
+        turn: { id: "turn-nd-1", status: "completed", durationMs: 7000 },
+      });
+
+      // 场景 2：重载后中途接管会话，未收到 turn/started 但收到 tokenUsage + turn/completed(durationMs)
+      svc.state.getOrCreate("t-midway", { loaded: true, cwd: rootDir, model: "gpt-6.3-astra" });
+      svc.state.handleNotification("thread/tokenUsage/updated", {
+        threadId: "t-midway",
+        tokenUsage: {
+          total: { inputTokens: 2000, cachedInputTokens: 1000, outputTokens: 300, reasoningOutputTokens: 0, totalTokens: 2300 },
+          last: { inputTokens: 2000, cachedInputTokens: 1000, outputTokens: 300, reasoningOutputTokens: 0, totalTokens: 2300 },
+        },
+      });
+      svc.state.handleNotification("turn/completed", {
+        threadId: "t-midway",
+        turn: {
+          id: "turn-mid-1",
+          status: "completed",
+          durationMs: 3000,
+          items: [{ type: "agentMessage", text: "Midway done" }],
+        },
+      });
+    } finally {
+      Date.now = origNow;
+    }
+
+    const r1 = svc.ledger.recentForThread("t-nodelta", 1)[0];
+    assert.equal(r1.ttftMs, 900);
+    assert.equal(r1.durationMs, 7000);
+    assert.equal(r1.genMs, 2000); // 7000 - 5000 工具暂停
+    assert.equal(r1.cacheRate, 90);
+    assert.equal(r1.tokPerSec, 100);
+    assert.equal(r1.totalTokens, 5200);
+
+    const r2 = svc.ledger.recentForThread("t-midway", 1)[0];
+    assert.equal(r2.durationMs, 3000);
+    assert.equal(r2.totalTokens, 2300);
+    assert.equal(r2.cacheRate, 50);
+    assert.equal(r2.tokPerSec, 100);
+  });
+
+  await t.test("idle handoff waits for thread/closed, serializes resume and never applies the close deletion policy", async () => {
+    const svc = bridge({ closeThreadAction: "delete" });
+    const calls = [];
+    const threadId = "plain-chat";
+    svc.client.isRunning = () => true;
+    svc.rpc = async (method) => {
+      calls.push(method);
+      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
+      if (method === "thread/resume") return { thread: { id: threadId, cwd: rootDir } };
+      if (method === "turn/start") return { turn: { id: "second" } };
+      throw new Error(method);
+    };
+    svc.state.markTurnStarting(threadId, "first");
+    svc.state.handleNotification("turn/completed", {
+      threadId, turn: { id: "nested", rootTurnId: "first", status: "completed" },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls, []);
+    svc.state.handleNotification("turn/completed", { threadId, turn: { id: "first", status: "completed" } });
+    const next = svc.chat({ threadId, prompt: "continue", waitSeconds: 0 });
+    await new Promise((r) => setImmediate(r));
+    svc.state.handleNotification("thread/closed", { threadId: "other" });
+    assert.deepEqual(calls, ["thread/unsubscribe"]);
+    svc.state.handleNotification("thread/closed", { threadId });
+    await next;
+    assert.deepEqual(calls, ["thread/unsubscribe", "thread/resume", "turn/start"]);
+    assert.equal(svc.state.get(threadId).activeTurnId, "second");
+    assert.equal(svc.state.waiters.size, 0);
+  });
+
+  await t.test("plain chat lifecycle verifies live and archived indexes and does not mask writer or missing-rollout failures", async () => {
+    const svc = bridge();
+    svc.client.isRunning = () => true;
+    const threadId = "plain";
+    svc.state.getOrCreate(threadId, { cwd: rootDir, loaded: false });
+    const act = (action) => svc.manageThread({ threadId, action });
+    let indexed = "active";
+    let failure = "thread plain already has an active writer";
+    let readable = true;
+    svc.rpc = async (method, params) => {
+      if (method === "thread/list") {
+        if (!params.includedThreadIds) return { data: [] };
+        assert.deepEqual(params.includedThreadIds, [threadId]);
+        const found = indexed === (params.archived ? "archived" : "active");
+        return { data: found ? [{ id: threadId }] : [] };
+      }
+      if (method === "thread/read") {
+        if (readable) return { thread: { id: threadId } };
+        throw new Error("RPC thread/read failed [-32600]: thread not loaded: plain");
+      }
+      assert.ok(["thread/archive", "thread/delete"].includes(method));
+      if (failure) throw new Error(`RPC ${method} failed [-32600]: ${failure}`);
+      return {};
+    };
+    for (const action of ["archive", "delete"]) await assert.rejects(act(action), /写锁冲突/);
+    failure = "no rollout found for thread id plain";
+    await assert.rejects(act("delete"), /未能确认删除/);
+    await assert.rejects(act("archive"), /未能确认归档/);
+    failure = "";
+    await assert.rejects(act("delete"), /未能确认删除/);
+    indexed = "missing";
+    await assert.rejects(act("delete"), /未能确认删除/);
+    await assert.rejects(act("archive"), /未能确认归档/);
+    assert.ok(svc.state.get(threadId));
+    indexed = "archived";
+    failure = "no rollout found for thread id plain";
+    assert.equal((await act("archive")).archived, true);
+    await assert.rejects(act("delete"), /未能确认删除/);
+    indexed = "missing";
+    readable = false;
+    assert.equal((await act("delete")).deleted, true);
+    svc.state.handleNotification("thread/closed", { threadId });
+    assert.equal(svc.state.get(threadId), undefined);
+  });
+
+  await t.test("confirmed deletion hides only the matching local plugin row and atomically advances the Desktop catalog", async (t) => {
+    const sqlite = process.getBuiltinModule?.("node:sqlite");
+    if (!sqlite) return t.skip("当前 Node 无内置 SQLite");
+    const dir = path.join(process.env.CODEX_HOME, "sqlite");
+    fs.mkdirSync(dir, { recursive: true });
+    const db = new sqlite.DatabaseSync(path.join(dir, "codex.db"));
+    t.after(() => db.close());
+    db.exec(`
+      CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT, originator TEXT, missing_candidate INTEGER);
+      CREATE TABLE local_thread_catalog_metadata(id INTEGER PRIMARY KEY, catalog_revision INTEGER);
+      INSERT INTO local_thread_catalog_metadata VALUES(1, 41);
+      INSERT INTO local_thread_catalog VALUES
+        ('local','visible','hip-agy-codex',0),
+        ('ssh','visible','hip-agy-codex',0),
+        ('local','hidden','hip-agy-codex',1),
+        ('local','native','Codex Desktop',0),
+        ('ssh','remote','hip-agy-codex',0);
+    `);
+    const svc = bridge();
+    svc.rpc = lifecycleStore(svc);
+    const revision = () => db.prepare("SELECT catalog_revision AS n FROM local_thread_catalog_metadata").get().n;
+    const visibleCount = () => db.prepare("SELECT count(*) AS n FROM local_thread_catalog WHERE missing_candidate=0").get().n;
+    for (const threadId of ["hidden", "native", "remote", "absent"]) {
+      assert.equal((await svc.manageThread({ action: "delete", threadId })).desktopWarning, undefined);
+    }
+    const archived = await svc.manageThread({ action: "archive", threadId: "visible" });
+    assert.match(archived.desktopWarning, /桌面列表仍有旧条目/);
+    assert.equal(revision(), 41);
+    assert.equal(visibleCount(), 4);
+    const rpc = svc.rpc;
+    svc.rpc = (method, params) => method === "thread/read" ? { thread: { id: "visible" } } : rpc(method, params);
+    await assert.rejects(svc.manageThread({ action: "delete", threadId: "visible" }), /未能确认删除/);
+    assert.equal(revision(), 41);
+    assert.equal(visibleCount(), 4);
+    svc.rpc = rpc;
+    const result = await svc.manageThread({ action: "delete", threadId: "visible" });
+    assert.equal(result.deleted, true);
+    assert.equal(result.desktopWarning, undefined);
+    await svc.manageThread({ action: "delete", threadId: "visible" });
+    assert.equal(revision(), 42);
+    assert.equal(visibleCount(), 3);
+    assert.equal(db.prepare("SELECT missing_candidate AS n FROM local_thread_catalog WHERE host_id='local' AND thread_id='visible'").get().n, 1);
+    db.exec("UPDATE local_thread_catalog_metadata SET id=2; INSERT INTO local_thread_catalog VALUES('local','rollback','hip-agy-codex',0)");
+    const log = t.mock.method(console, "error", () => {});
+    const failed = await svc.manageThread({ action: "delete", threadId: "rollback" });
+    assert.equal(failed.deleted, true);
+    assert.match(failed.desktopWarning, /同步失败/);
+    assert.equal(log.mock.callCount(), 1);
+    assert.equal(visibleCount(), 4);
+    assert.equal(revision(), 42);
+
+    const old = new sqlite.DatabaseSync(path.join(dir, "codex-dev.db"));
+    t.after(() => old.close());
+    old.exec(`
+      CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT, missing_candidate INTEGER);
+      CREATE TABLE local_thread_catalog_metadata(id INTEGER PRIMARY KEY, catalog_revision INTEGER);
+      INSERT INTO local_thread_catalog_metadata VALUES(1, 5);
+      INSERT INTO local_thread_catalog VALUES('local','old',0), ('local','unknown',0),
+        ('local','rollback',0), ('ssh','old',0);
+    `);
+    svc.ledger.recentForThread = id => id === "unknown" ? [] : [{ threadId: id }];
+    const del = threadId => svc.manageThread({ action: "delete", threadId });
+    assert.match((await del("unknown")).desktopWarning, /插件调用记录/);
+    assert.match((await del("rollback")).desktopWarning, /多个桌面目录/);
+    assert.equal((await del("old")).desktopWarning, undefined);
+    assert.equal(old.prepare("SELECT catalog_revision FROM local_thread_catalog_metadata").get().catalog_revision, 6);
+    assert.deepEqual(old.prepare("SELECT host_id,thread_id FROM local_thread_catalog WHERE missing_candidate=1").all().map(r => [r.host_id,r.thread_id]), [["local","old"]]);
+    assert.equal(visibleCount(), 4);
+  });
+
+  await t.test("panel rejects stale polls across deletion, overlapping actions and project refresh", async () => {
+    const { MonitorSequence } = await import(pathToFileURL(path.join(tmpDir, "ui", "monitor-sequence.mjs")).href);
+    const seq = new MonitorSequence();
+    const before = seq.next();
+    const del = seq.beginAction("a");
+    assert.equal(seq.beginAction("a"), null);
+    assert.equal(seq.busy, true);
+    assert.equal(seq.accept(before), false);
+    const during = seq.next();
+    assert.equal(seq.accept(during), false);
+    assert.equal(seq.finishAction("a", del), true);
+    assert.equal(seq.accept(during), false);
+    assert.equal(seq.busy, false);
+    const first = seq.beginAction("a");
+    const second = seq.beginAction("b");
+    assert.equal(seq.finishAction("b", second), true);
+    assert.equal(seq.busy, true);
+    assert.equal(seq.finishAction("a", first), false);
+    const archive = seq.beginAction("c");
+    assert.equal(seq.accept(seq.next()), false);
+    assert.equal(seq.finishAction("c", archive), true);
+    assert.equal(seq.accept(seq.next()), true);
+  });
+
+  await t.test("release checks every loaded page and keeps a still loaded thread after unsubscribe", async () => {
+    for (const status of ["unsubscribed", "notSubscribed"]) {
+      const svc = bridge();
+      svc.client.isRunning = () => true;
+      const threadId = "check-unload";
+      const st = svc.state.getOrCreate(threadId, { loaded: true });
+      svc.state.waitForUnload = () => ({ promise: Promise.resolve(false), cancel() {} });
+      let loaded = true;
+      svc.rpc = async (method, params) => {
+        if (method === "thread/unsubscribe") return { status };
+        assert.equal(method, "thread/loaded/list");
+        if (!params.cursor) return { data: ["other"], nextCursor: "next" };
+        assert.equal(params.cursor, "next");
+        return { data: loaded ? [threadId] : [] };
+      };
+      await assert.rejects(svc.closeThreads({ threadId }), /尚未确认释放/);
+      assert.equal(st.loaded, true);
+      loaded = false;
+      assert.deepEqual((await svc.closeThreads({ threadId })).closed, [threadId]);
+      assert.equal(st.loaded, false);
+    }
+  });
+
+  await t.test("a delayed loaded list cannot show a closed thread as busy or reload a finished turn", async () => {
+    const svc = bridge();
+    svc.client.isRunning = () => true;
+    const threadId = "unload";
+    const st = svc.state.getOrCreate(threadId, { loaded: true });
+    st.initializedTurnId = "done";
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    svc.rpc = async method => {
+      if (method === "thread/list") return { data: [{ id: threadId }] };
+      await delayed;
+      return { data: [threadId] };
+    };
+    const pending = svc.getMonitorState();
+    svc.state.handleNotification("thread/closed", { threadId });
+    svc.state.markTurnStarting(threadId, "done");
+    svc.state.handleNotification("turn/completed", { threadId, turn: { id: "done" } });
+    release();
+    for (const view of [await pending, svc.getMonitorStateFast()]) {
+      assert.equal(view.threads[0].loaded, false);
+      assert.equal(view.activeCount, 0);
+    }
+    assert.equal(st.loaded, false);
+    st.loaded = true;
+    assert.equal((await svc.getMonitorState()).loadedCount, 1);
+    svc.state.handleNotification("thread/status/changed", { threadId, status: { type: "notLoaded" } });
+    assert.equal(svc.getMonitorStateFast().loadedCount, 0);
+    // 未收到 closed 时，完整加载列表也应覆盖旧的本地标记。
+    st.loaded = true;
+    svc.rpc = async () => ({ data: [] });
+    assert.equal((await svc.getMonitorState()).threads.length, 0);
+    assert.equal(svc.getMonitorStateFast().threads.length, 0);
+  });
+
+  await t.test("failed turn start releases idle sessions only after checking Codex status", async () => {
+    for (const type of ["idle", "active", "notLoaded"]) {
+      const svc = bridge();
+      svc.client.isRunning = () => true;
+      const threadId = "failed-start";
+      const calls = [];
+      svc.rpc = async method => {
+        calls.push(method);
+        if (method === "thread/start") return { thread: { id: threadId } };
+        if (method === "turn/start") throw new Error("timeout");
+        if (method === "thread/read") return { thread: { status: { type } } };
+        if (method === "thread/unsubscribe") return { status: "notLoaded" };
+        assert.fail(method);
+      };
+      await assert.rejects(svc.chat({ prompt: "test", waitSeconds: 0 }), /timeout/);
+      await svc.withThreadLock(threadId, async () => {});
+      assert.ok(calls.includes("thread/read"));
+      assert.equal(calls.includes("thread/unsubscribe"), type === "idle");
+      assert.equal(svc.state.get(threadId).loaded, type === "active");
+    }
+  });
+
+  await t.test("late list and loaded responses cannot restore removed threads to live or fast views", async () => {
+    for (const action of ["delete", "archive"]) {
+      const svc = bridge();
+      const lifecycle = lifecycleStore(svc);
+      svc.client.isRunning = () => true;
+      const id = "removed";
+      let release;
+      const delayed = new Promise((resolve) => { release = resolve; });
+      let rows = [{ id }, { id: "still-here" }];
+      svc.rpc = async (method, params) => {
+        if (method === "thread/loaded/list") return { data: [id] };
+        if (method === "thread/list" && !params.sourceKinds) {
+          const snapshot = rows;
+          await delayed;
+          return { data: snapshot };
+        }
+        return lifecycle(method, params);
+      };
+      const pending = svc.getMonitorState();
+      await svc.manageThread({ action, threadId: id });
+      rows = [{ id: "still-here" }];
+      release();
+      const result = await pending;
+      for (const view of [result, svc.getMonitorStateFast()]) {
+        assert.deepEqual(view.threads.map(t => t.threadId), ["still-here"]);
+        assert.equal(view.loadedCount, 0);
+      }
+      if (action === "archive") {
+        rows = [{ id }];
+        assert.equal((await svc.getMonitorState()).threads[0].threadId, id);
+      }
+    }
+  });
+
+  await t.test("a fresh list drops an unloaded chat removed by Desktop from both panel views", async () => {
+    const svc = bridge();
+    svc.client.isRunning = () => true;
+    const threadId = "external";
+    svc.state.getOrCreate(threadId, { loaded: false, cwd: rootDir });
+    let data = [{ id: threadId, cwd: rootDir }];
+    svc.rpc = async (method) => ({ data: method === "thread/list" ? data : [] });
+    assert.equal((await svc.getMonitorState()).threads.length, 1);
+    data = [];
+    assert.equal((await svc.getMonitorState()).threads.length, 0);
+    assert.equal(svc.getMonitorStateFast().threads.length, 0);
+    svc.rpc = async (method) => {
+      if (method === "thread/list") throw new Error("list unavailable");
+      return { data: [] };
+    };
+    await assert.rejects(svc.getMonitorState(), /list unavailable/);
+    assert.equal(svc.monitorReads.size, 0);
+    svc.client.isRunning = () => false;
+    assert.equal((await svc.getMonitorState()).threads.length, 0);
+  });
+
+  await t.test("delete and archive cascade bottom-up across review/guardian subthreads, handle missing rollout idempotently, and isolate subAgent notifications", async () => {
+    const casDir = path.join(tmpDir, "cascade-lifecycle");
+    const svc = new CodexBridgeService(new ConfigStore(casDir));
+    svc.client.isRunning = () => true;
+
+    // 1) 内部 subAgent 的 thread/started 通知只建立父子映射，不得混入主会话跟踪表
+    svc.state.handleNotification("thread/started", {
+      thread: {
+        id: "sub-live-mem",
+        parentThreadId: "p-del-1",
+        cwd: rootDir,
+        source: { subAgent: "review" },
+      },
+    });
+    assert.equal(svc.state.get("sub-live-mem"), undefined);
+
+    const actions = [];
+    const store = lifecycleStore(svc);
+    svc.rpc = async (method, params) => {
+      if (params.includedThreadIds || method === "thread/read") return store(method, params);
+      if (method === "thread/list") {
+        if (Array.isArray(params?.sourceKinds)) {
+          assert.equal(params.modelProviders, undefined, "按供应商索引查不到 review 的父 ID");
+          if (!params.archived && Number(params.cursor ?? 0) < 4) {
+            return { data: [], nextCursor: String(Number(params.cursor ?? 0) + 1) };
+          }
+          if (params.archived === true) {
+            return {
+              data: [{ id: "sub-arch-old", parentThreadId: "p-del-1", source: { subAgent: "review" } }],
+            };
+          }
+          return {
+            data: [
+              { id: "sub-rev-a", parentThreadId: "p-del-1", source: { subAgent: "review" } },
+              { id: "sub-guard-a", parentThreadId: "p-del-1", source: { subAgent: { other: "guardian" } } },
+              { id: "sub-nested-grand", parentThreadId: "sub-rev-a", source: { subAgent: "other" } },
+              { id: "sub-rev-arch", parentThreadId: "p-arch-1", source: { subAgent: "review" } },
+              { id: "sub-writer-locked", parentThreadId: "p-writer-locked", source: { subAgent: "review" } },
+              { id: "sub-busy", parentThreadId: "p-busy", status: { type: "active" } },
+              { id: "sub-blocked", parentThreadId: "p-partial" },
+              { id: "sub-free", parentThreadId: "p-partial" },
+              { id: "sub-unrelated", parentThreadId: "p-other", source: { subAgent: "review" } },
+            ],
+          };
+        }
+        return {
+          data: [{ id: "side-attached-1", attachedToThreadId: "p-del-1" }],
+        };
+      }
+      if (method === "thread/delete") {
+        actions.push(`del:${params.threadId}`);
+        if (params.threadId === "p-already-gone") {
+          throw new Error("RPC thread/delete failed [-32600]: no rollout found for thread id p-already-gone");
+        }
+        if (params.threadId === "p-fork-blocked") {
+          throw new Error("RPC thread/delete failed [-32600]: cannot delete thread p-fork-blocked: forked history still references it");
+        }
+        if (params.threadId === "sub-blocked") throw new Error("thread sub-blocked already has an active writer");
+        if (params.threadId === "p-writer-locked") {
+          throw new Error("RPC thread/delete failed [-32600]: thread p-writer-locked already has an active writer");
+        }
+        return {};
+      }
+      if (method === "thread/archive") {
+        actions.push(`arch:${params.threadId}`);
+        return store(method, params);
+      }
+      return {};
+    };
+
+    svc.state.getOrCreate("p-del-1", { loaded: true, cwd: rootDir });
+    const delRes = await svc.manageThread({ action: "delete", threadId: "p-del-1" });
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.deleted, true);
+    assert.equal(svc.state.get("p-del-1"), undefined);
+
+    const delCalls = actions.filter((a) => a.startsWith("del:"));
+    // 独立附加聊天不抢先删除，父会话成功后才清理派生的子会话。
+    assert.ok(!delCalls.includes("del:side-attached-1"));
+    assert.ok(delCalls.indexOf("del:p-del-1") < delCalls.indexOf("del:sub-rev-a"));
+    assert.ok(delCalls.indexOf("del:sub-nested-grand") < delCalls.indexOf("del:sub-rev-a"));
+    for (const expected of ["del:sub-live-mem", "del:sub-rev-a", "del:sub-guard-a", "del:sub-arch-old"]) {
+      assert.ok(delCalls.includes(expected), `missing ${expected} in ${delCalls.join(",")}`);
+    }
+    assert.ok(!delCalls.includes("del:sub-unrelated"));
+
+    // 2) 归档同样先归档父会话再级联归档未归档的 subAgent* 子会话
+    actions.length = 0;
+    svc.state.getOrCreate("p-arch-1", { loaded: true, cwd: rootDir });
+    const archRes = await svc.manageThread({ action: "archive", threadId: "p-arch-1" });
+    assert.equal(archRes.ok, true);
+    assert.deepEqual(
+      actions.filter((a) => a.startsWith("arch:")),
+      ["arch:p-arch-1", "arch:sub-rev-arch"]
+    );
+
+    // 3) 已被外部删除的会话报 no rollout found 时幂等成功；分叉引用或被 Codex Desktop 占用则转译中文且不误删其 subAgent 子会话
+    const goneRes = await svc.manageThread({ action: "delete", threadId: "p-already-gone" });
+    assert.equal(goneRes.ok, true);
+    await assert.rejects(
+      () => svc.manageThread({ action: "delete", threadId: "p-fork-blocked" }),
+      /分叉子会话引用/
+    );
+    actions.length = 0;
+    await assert.rejects(
+      () => svc.manageThread({ action: "delete", threadId: "p-writer-locked" }),
+      /写锁冲突/
+    );
+    assert.ok(!actions.includes("del:sub-writer-locked"));
+    await assert.rejects(svc.manageThread({ action: "delete", threadId: "p-busy" }), /子会话 sub-busy 有活动任务/);
+    assert.ok(!actions.includes("del:p-busy"));
+    await assert.rejects(svc.manageThread({ action: "delete", threadId: "p-partial" }), /主会话已删除.*sub-blocked/);
+    assert.ok(actions.includes("del:sub-free"));
+  });
+
+  await t.test("reconcileOrphanSubthreads cleans up orphaned/desynced plugin subthreads while sparing active and native Codex threads", async () => {
+    const recDir = path.join(tmpDir, "reconcile-orphans");
+    const svc = new CodexBridgeService(new ConfigStore(recDir));
+    svc.client.isRunning = () => true;
+
+    const ops = [];
+    const store = lifecycleStore(svc);
+    svc.rpc = async (method, params) => {
+      if (params.includedThreadIds?.[0].startsWith("sub-")) return store(method, params);
+      if (method === "thread/list") {
+        if (!params.includedThreadIds && Array.isArray(params?.sourceKinds)) {
+          return {
+            data: [
+              // 父会话正常未归档 -> 保留
+              { id: "sub-parent-alive", parentThreadId: "p-alive", originator: "hip-agy-codex", createdAt: 1000, status: { type: "notLoaded" } },
+              // 父会话已归档 -> 应同步归档
+              { id: "sub-parent-archived", parentThreadId: "p-archived", originator: "hip-agy-codex", createdAt: 1000, status: { type: "notLoaded" } },
+              // 历史孤儿只做可恢复归档，不做永久删除
+              { id: "sub-parent-deleted", parentThreadId: "p-deleted", originator: "hip-agy-codex", createdAt: 1000, status: { type: "notLoaded" } },
+              { id: "sub-active", parentThreadId: "p-deleted", originator: "hip-agy-codex", status: { type: "active" } },
+              { id: "sub-readable", parentThreadId: "p-unlisted", originator: "hip-agy-codex", status: { type: "notLoaded" } },
+              // 非本插件（Codex Desktop 原生）的孤儿子会话 -> 严禁触碰
+              { id: "sub-native-desktop", parentThreadId: "p-native-deleted", originator: "Codex Desktop", createdAt: 1000, status: { type: "notLoaded" } },
+            ],
+          };
+        }
+        if (Array.isArray(params?.includedThreadIds)) {
+          if (params.archived === false) {
+            return { data: params.includedThreadIds.includes("p-alive") ? [{ id: "p-alive" }] : [] };
+          }
+          if (params.archived === true) {
+            return { data: params.includedThreadIds.includes("p-archived") ? [{ id: "p-archived" }] : [] };
+          }
+        }
+        return { data: [] };
+      }
+      if (method === "thread/read") {
+        if (params.threadId === "p-deleted") {
+          throw new Error("RPC thread/read failed [-32600]: thread not loaded: p-deleted");
+        }
+        return { thread: { id: params.threadId } };
+      }
+      if (method === "thread/archive") {
+        ops.push(`arch:${params.threadId}`);
+        return store(method, params);
+      }
+      if (method === "thread/delete") {
+        ops.push(`del:${params.threadId}`);
+        return {};
+      }
+      return {};
+    };
+
+    const res = await svc.reconcileOrphanSubthreads();
+    assert.deepEqual(res.archived, ["sub-parent-archived", "sub-parent-deleted"]);
+    assert.deepEqual(ops, ["arch:sub-parent-archived", "arch:sub-parent-deleted"]);
+    assert.equal(svc.orphanReconcileInFlight, null);
   });
 });

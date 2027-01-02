@@ -65,6 +65,7 @@ export interface ThreadRuntime {
   turnFirstDeltaAt: number | null;
   turnBaseUsage: RawUsageSnapshot | null;
   turnHasUsageUpdate: boolean;
+  isReviewTurn: boolean;
   activeToolIds: Set<string>;
   pauseStartedAt: number | null;
   turnPausedMs: number;
@@ -74,7 +75,7 @@ export interface ThreadRuntime {
 }
 
 interface Waiter {
-  matches: (completedThreadId?: string) => boolean;
+  matches: (completedThreadId?: string, closedThreadId?: string) => boolean;
   finish: (settled: boolean) => void;
 }
 
@@ -110,22 +111,43 @@ function extractFilesFromDiff(diff: string, target: Set<string>): void {
 
 export class ThreadStateManager {
   private threads = new Map<string, ThreadRuntime>();
+  private knownSubthreadIds = new Set<string>();
   private requestIndex = new Map<string, string>(); // requestId -> threadId
   private waiters = new Set<Waiter>();
   private inFlightStarts = 0;
   private sessionTokens = { input: 0, cached: 0, output: 0, total: 0 };
   private onRateLimitsUpdate?: (rateLimits: Record<string, unknown>) => void;
-  private onTurnCompleted?: (record: TurnMetricRecord) => void;
+  private onTurnCompleted?: (record: TurnMetricRecord, meta: { isReviewTurn: boolean }) => void;
   private onThreadDeleted?: (threadId: string) => void;
+  private onThreadUnloaded?: (threadId: string) => void;
+  private onTurnSettled?: (threadId: string, turnId: string | null) => void;
+  private onSubthreadStarted?: (parentThreadId: string, childThreadId: string) => void;
 
   constructor(opts?: {
     onRateLimitsUpdate?: (rateLimits: Record<string, unknown>) => void;
-    onTurnCompleted?: (record: TurnMetricRecord) => void;
+    onTurnCompleted?: (record: TurnMetricRecord, meta: { isReviewTurn: boolean }) => void;
     onThreadDeleted?: (threadId: string) => void;
+    onThreadUnloaded?: (threadId: string) => void;
+    onTurnSettled?: (threadId: string, turnId: string | null) => void;
+    onSubthreadStarted?: (parentThreadId: string, childThreadId: string) => void;
   }) {
     this.onRateLimitsUpdate = opts?.onRateLimitsUpdate;
     this.onTurnCompleted = opts?.onTurnCompleted;
     this.onThreadDeleted = opts?.onThreadDeleted;
+    this.onThreadUnloaded = opts?.onThreadUnloaded;
+    this.onTurnSettled = opts?.onTurnSettled;
+    this.onSubthreadStarted = opts?.onSubthreadStarted;
+  }
+
+  private rememberSubthread(childThreadId: string, parentThreadId?: string | null): void {
+    this.knownSubthreadIds.add(childThreadId);
+    if (this.knownSubthreadIds.size > 500) {
+      const oldest = this.knownSubthreadIds.values().next().value;
+      if (oldest) this.knownSubthreadIds.delete(oldest);
+    }
+    if (parentThreadId) {
+      this.onSubthreadStarted?.(parentThreadId, childThreadId);
+    }
   }
 
   beginTurnStart(): void {
@@ -201,6 +223,7 @@ export class ThreadStateManager {
         turnFirstDeltaAt: null,
         turnBaseUsage: null,
         turnHasUsageUpdate: false,
+        isReviewTurn: false,
         activeToolIds: new Set(),
         pauseStartedAt: null,
         turnPausedMs: 0,
@@ -233,6 +256,7 @@ export class ThreadStateManager {
   }
 
   markUnloaded(threadId: string): void {
+    this.onThreadUnloaded?.(threadId);
     const st = this.threads.get(threadId);
     if (!st) return;
     st.loaded = false;
@@ -271,8 +295,20 @@ export class ThreadStateManager {
    * 幂等初始化轮次状态：同一 turnId 仅重置一次，防止同块 stdout 中先到达的 turn/completed 终态被覆盖。
    */
   markTurnStarting(threadId: string, turnId: string): void {
-    const st = this.getOrCreate(threadId, { loaded: true });
+    const st = this.getOrCreate(threadId);
     if (turnId && st.initializedTurnId === turnId) {
+      return;
+    }
+    st.loaded = true;
+    // 若当前活跃轮次仅绑定了占位符（pending/review），升级为真实 turnId 而不清空已采集的计时与流式数据
+    if (
+      turnId &&
+      st.activeTurnId !== null &&
+      (st.initializedTurnId === "pending" || st.initializedTurnId === "review")
+    ) {
+      st.initializedTurnId = turnId;
+      st.activeTurnId = turnId;
+      st.lastTurnId = turnId;
       return;
     }
     const now = Date.now();
@@ -292,11 +328,40 @@ export class ThreadStateManager {
     st.turnFirstDeltaAt = null;
     st.turnBaseUsage = st.rawTotalUsage ? { ...st.rawTotalUsage } : null;
     st.turnHasUsageUpdate = false;
+    st.isReviewTurn = turnId === "review";
     st.activeToolIds.clear();
     st.pauseStartedAt = null;
     st.turnPausedMs = 0;
     st.lastError = null;
     st.updatedAt = now;
+  }
+
+  private noteFirstResponse(st: ThreadRuntime, now = Date.now()): void {
+    if (st.turnStartedAt !== null && st.turnFirstDeltaAt === null) {
+      st.turnFirstDeltaAt = now;
+    }
+  }
+
+  applyExternalTurnUsage(
+    threadId: string,
+    usage: { inputTokens: number; cachedTokens: number; outputTokens: number; totalTokens: number }
+  ): void {
+    if (usage.totalTokens <= 0) return;
+    this.sessionTokens.input += usage.inputTokens;
+    this.sessionTokens.cached += usage.cachedTokens;
+    this.sessionTokens.output += usage.outputTokens;
+    this.sessionTokens.total += usage.totalTokens;
+    const st = this.threads.get(threadId);
+    if (!st) return;
+    const prev = st.tokenUsage;
+    st.tokenUsage = {
+      input: (prev?.input ?? 0) + usage.inputTokens,
+      cached: (prev?.cached ?? 0) + usage.cachedTokens,
+      output: (prev?.output ?? 0) + usage.outputTokens,
+      total: (prev?.total ?? 0) + usage.totalTokens,
+      contextTokens: usage.totalTokens,
+      contextWindow: prev?.contextWindow ?? null,
+    };
   }
 
   clearTurnSummary(threadId: string): void {
@@ -315,6 +380,7 @@ export class ThreadStateManager {
     st.rawLastUsage = null;
     st.turnBaseUsage = null;
     st.turnHasUsageUpdate = false;
+    st.isReviewTurn = false;
     st.lastReply = "";
     st.lastReplyOrigLen = 0;
     st.reviewOutput = null;
@@ -398,6 +464,37 @@ export class ThreadStateManager {
     }
 
     if (!threadId) return;
+    // 卸载可能晚于 RPC 返回。终态通知不得重新创建已移除的主会话或子会话。
+    if (method === "thread/closed") {
+      this.markUnloaded(threadId);
+      this.notifyWaiters(undefined, threadId);
+      return;
+    }
+    if (method === "thread/status/changed" && (params.status as { type?: string } | undefined)?.type === "notLoaded") {
+      const existing = this.get(threadId);
+      if (!existing || !this.hasActiveWork(existing)) this.markUnloaded(threadId);
+      return;
+    }
+    if (method === "thread/archived" || method === "thread/deleted") {
+      this.knownSubthreadIds.delete(threadId);
+      this.remove(threadId);
+      this.onThreadDeleted?.(threadId);
+      this.notifyWaiters(threadId, threadId);
+      return;
+    }
+    if (method === "thread/started") {
+      const t = params.thread as Record<string, unknown> | undefined;
+      const parentId = asString(t?.parentThreadId);
+      const srcObj = t?.source && typeof t.source === "object" ? (t.source as Record<string, unknown>) : null;
+      const isSubAgent = Boolean(parentId || (srcObj && ("subAgent" in srcObj || "subagent" in srcObj)));
+      if (isSubAgent) {
+        this.rememberSubthread(threadId, parentId);
+        if (!this.threads.has(threadId)) return;
+      }
+    } else if (this.knownSubthreadIds.has(threadId) && !this.threads.has(threadId)) {
+      return;
+    }
+
     const st = this.getOrCreate(threadId);
     st.updatedAt = Date.now();
 
@@ -406,27 +503,33 @@ export class ThreadStateManager {
         const t = params.thread as Record<string, unknown> | undefined;
         st.loaded = true;
         if (asString(t?.cwd)) st.cwd = asString(t?.cwd)!;
+        if (!st.model && asString(t?.model)) st.model = asString(t?.model)!;
+        if (!st.effort && asString(t?.reasoningEffort)) st.effort = asString(t?.reasoningEffort)!;
         break;
       }
 
-      case "thread/closed": {
-        this.markUnloaded(threadId);
-        this.notifyWaiters(threadId);
-        break;
-      }
-
-      case "thread/archived":
-      case "thread/deleted": {
-        this.remove(threadId);
-        this.onThreadDeleted?.(threadId);
-        this.notifyWaiters(threadId);
+      case "thread/settings/updated": {
+        const ts = params.threadSettings as Record<string, unknown> | undefined;
+        if (ts && typeof ts === "object") {
+          if (!st.model && asString(ts.model)) st.model = asString(ts.model)!;
+          if (!st.effort && asString(ts.effort)) st.effort = asString(ts.effort)!;
+        }
         break;
       }
 
       case "turn/started": {
         const turn = params.turn as Record<string, unknown> | undefined;
-        const turnId = asString(turn?.id);
+        const turnId = asString(turn?.rootTurnId) ?? asString(turn?.id);
         if (turnId) {
+          // 外层轮次已在运行期间（如 review 或自动审批派生内部子轮次），不重置当前轮次的计时与流式状态
+          if (
+            st.activeTurnId !== null &&
+            st.initializedTurnId !== null &&
+            st.initializedTurnId !== "pending" &&
+            st.initializedTurnId !== "review"
+          ) {
+            break;
+          }
           this.markTurnStarting(threadId, turnId);
         } else if (st.status === "idle") {
           st.status = "inProgress";
@@ -439,6 +542,11 @@ export class ThreadStateManager {
         if (!item) break;
         const itemType = asString(item.type);
         const itemId = asString(item.id);
+        if (itemType === "enteredReviewMode") {
+          st.isReviewTurn = true;
+        } else if (itemType && itemType !== "userMessage") {
+          this.noteFirstResponse(st);
+        }
         if (itemType === "fileChange" && itemId && Array.isArray(item.changes)) {
           const paths = (item.changes as Array<Record<string, unknown>>)
             .map((c) => asString(c?.path))
@@ -454,16 +562,12 @@ export class ThreadStateManager {
       case "item/reasoning/textDelta":
       case "item/reasoning/summaryTextDelta":
       case "item/plan/delta": {
-        if (st.turnStartedAt !== null && st.turnFirstDeltaAt === null) {
-          st.turnFirstDeltaAt = Date.now();
-        }
+        this.noteFirstResponse(st);
         break;
       }
 
       case "item/agentMessage/delta": {
-        if (st.turnStartedAt !== null && st.turnFirstDeltaAt === null) {
-          st.turnFirstDeltaAt = Date.now();
-        }
+        this.noteFirstResponse(st);
         const itemId = asString(params.itemId) ?? "_default";
         const delta = typeof params.delta === "string" ? params.delta : "";
         if (delta) {
@@ -484,6 +588,12 @@ export class ThreadStateManager {
         const item = params.item as Record<string, unknown> | undefined;
         if (!item) break;
         const itemType = asString(item.type);
+        if (itemType === "enteredReviewMode" || itemType === "exitedReviewMode") {
+          st.isReviewTurn = true;
+        }
+        if (itemType && itemType !== "userMessage" && itemType !== "enteredReviewMode") {
+          this.noteFirstResponse(st);
+        }
         const itemIdForTiming = asString(item.id);
         if (itemIdForTiming && st.activeToolIds.delete(itemIdForTiming)) {
           this.syncPauseInterval(st);
@@ -602,10 +712,28 @@ export class ThreadStateManager {
       case "turn/completed": {
         const turn = params.turn as Record<string, unknown> | undefined;
         const status = asString(turn?.status);
-        const turnId = asString(turn?.id);
-        // 若完成通知先于 turn/started 到达，先按 turnId 幂等初始化，避免把上一轮回复/文件遗留到本轮
-        if (turnId && st.initializedTurnId !== turnId) {
-          this.markTurnStarting(threadId, turnId);
+        const rawTurnId = asString(turn?.id);
+        const rootTurnId = asString(turn?.rootTurnId);
+        const turnId = rootTurnId ?? rawTurnId;
+        if (turnId && st.initializedTurnId === turnId && !st.loaded) break;
+        st.loaded = true;
+        // 若是嵌套子轮次结束而外层根轮次仍在运行，等待外层根轮次完成再结算
+        if (rootTurnId && rawTurnId && rootTurnId !== rawTurnId && st.activeTurnId === rootTurnId) {
+          break;
+        }
+        // 仅在当前无活跃轮次（完成通知早于 turn/started 到达）时清理上一轮遗留回复，保留本轮已到达的 tokenUsage 更新
+        if (st.activeTurnId === null && turnId && st.initializedTurnId !== turnId) {
+          st.agentTextByItem.clear();
+          st.fileChangePathsByItem.clear();
+          st.lastReply = "";
+          st.lastReplyOrigLen = 0;
+          st.reviewOutput = null;
+          st.reviewOutputOrigLen = 0;
+          st.changedFiles.clear();
+          st.recentActions = [];
+          st.turnStartedAt = null;
+          st.turnFirstDeltaAt = null;
+          st.turnPausedMs = 0;
         }
         if (turnId) {
           st.initializedTurnId = turnId;
@@ -623,24 +751,40 @@ export class ThreadStateManager {
         } else {
           st.status = "completed";
         }
-        // 从最终 turn.items 兜底提取 agentMessage（防止漏收 delta，并严格限制内存保留长度）
-        if (!st.lastReply && Array.isArray(turn?.items)) {
+        // 从最终 turn.items 兜底提取 agentMessage / exitedReviewMode
+        if (Array.isArray(turn?.items)) {
           for (const it of turn.items as Array<Record<string, unknown>>) {
-            if (it?.type === "agentMessage" && typeof it.text === "string" && it.text.trim()) {
+            if (it?.type === "enteredReviewMode" || it?.type === "exitedReviewMode") {
+              st.isReviewTurn = true;
+            }
+            if (!st.lastReply && it?.type === "agentMessage" && typeof it.text === "string" && it.text.trim()) {
               st.lastReply = it.text.slice(0, MAX_ITEM_TEXT_CHARS);
               st.lastReplyOrigLen = it.text.length;
             } else if (it?.type === "exitedReviewMode" && typeof it.review === "string" && it.review.trim()) {
               const capped = it.review.slice(0, MAX_ITEM_TEXT_CHARS);
-              st.reviewOutput = capped;
-              st.reviewOutputOrigLen = it.review.length;
-              st.lastReply = capped;
-              st.lastReplyOrigLen = it.review.length;
+              if (!st.reviewOutput) {
+                st.reviewOutput = capped;
+                st.reviewOutputOrigLen = it.review.length;
+              }
+              if (!st.lastReply) {
+                st.lastReply = capped;
+                st.lastReplyOrigLen = it.review.length;
+              }
             }
           }
         }
+        const serverDurationMs =
+          typeof turn?.durationMs === "number" && Number.isFinite(turn.durationMs) && turn.durationMs > 0
+            ? Math.round(turn.durationMs)
+            : typeof turn?.startedAt === "number" &&
+                typeof turn?.completedAt === "number" &&
+                turn.completedAt > turn.startedAt
+              ? Math.round((turn.completedAt - turn.startedAt) * 1000)
+              : 0;
         st.agentTextByItem.clear();
         st.fileChangePathsByItem.clear();
-        this.emitTurnMetric(st, turnId || st.lastTurnId || "");
+        this.emitTurnMetric(st, turnId || st.lastTurnId || "", serverDurationMs);
+        this.onTurnSettled?.(threadId, st.lastTurnId);
         this.notifyWaiters(threadId);
         break;
       }
@@ -655,6 +799,7 @@ export class ThreadStateManager {
         st.pauseStartedAt = null;
         st.status = "failed";
         st.activeTurnId = null;
+        this.onTurnSettled?.(threadId, st.lastTurnId);
         this.notifyWaiters(threadId);
         break;
       }
@@ -894,16 +1039,19 @@ export class ThreadStateManager {
     return { inputTokens, cachedTokens, outputTokens, totalTokens };
   }
 
-  private emitTurnMetric(st: ThreadRuntime, turnId: string): void {
+  private emitTurnMetric(st: ThreadRuntime, turnId: string, serverDurationMs = 0): void {
     const now = Date.now();
     if (st.pauseStartedAt !== null) {
       st.turnPausedMs += Math.max(0, now - st.pauseStartedAt);
       st.pauseStartedAt = null;
     }
     st.activeToolIds.clear();
-    if (st.turnStartedAt === null && !st.turnHasUsageUpdate) return;
+    const isReviewTurn = st.isReviewTurn;
+    st.isReviewTurn = false;
+    if (st.turnStartedAt === null && !st.turnHasUsageUpdate && serverDurationMs <= 0) return;
 
-    const durationMs = st.turnStartedAt !== null ? Math.max(0, now - st.turnStartedAt) : 0;
+    const localDurationMs = st.turnStartedAt !== null ? Math.max(0, now - st.turnStartedAt) : 0;
+    const durationMs = localDurationMs > 0 ? localDurationMs : serverDurationMs;
     const ttftMs =
       st.turnStartedAt !== null && st.turnFirstDeltaAt !== null
         ? Math.max(0, st.turnFirstDeltaAt - st.turnStartedAt)
@@ -912,7 +1060,7 @@ export class ThreadStateManager {
 
     const { inputTokens, cachedTokens, outputTokens, totalTokens } = this.computeTurnTokenDelta(st);
 
-    if (totalTokens === 0 && !st.lastReply && st.status === "completed") {
+    if (totalTokens === 0 && !st.lastReply && !st.reviewOutput && st.status === "completed") {
       return;
     }
 
@@ -929,26 +1077,29 @@ export class ThreadStateManager {
       const tokPerSec =
         outputTokens > 0 && genMs > 0 ? Math.round((outputTokens / (genMs / 1000)) * 10) / 10 : null;
 
-      this.onTurnCompleted({
-        ts: now,
-        threadId: st.threadId,
-        turnId,
-        cwd: st.cwd,
-        project: extractProjectName(st.cwd),
-        model: st.model || "unknown",
-        ...(st.effort ? { effort: st.effort } : {}),
-        ...(st.serviceTier ? { serviceTier: st.serviceTier } : {}),
-        status: st.status,
-        durationMs,
-        ttftMs,
-        genMs,
-        inputTokens,
-        cachedTokens,
-        outputTokens,
-        totalTokens,
-        cacheRate,
-        tokPerSec,
-      });
+      this.onTurnCompleted(
+        {
+          ts: now,
+          threadId: st.threadId,
+          turnId,
+          cwd: st.cwd,
+          project: extractProjectName(st.cwd),
+          model: st.model || "unknown",
+          ...(st.effort ? { effort: st.effort } : {}),
+          ...(st.serviceTier ? { serviceTier: st.serviceTier } : {}),
+          status: st.status,
+          durationMs,
+          ttftMs,
+          genMs,
+          inputTokens,
+          cachedTokens,
+          outputTokens,
+          totalTokens,
+          cacheRate,
+          tokPerSec,
+        },
+        { isReviewTurn }
+      );
     }
 
     st.turnStartedAt = null;
@@ -971,9 +1122,9 @@ export class ThreadStateManager {
       : threadIds.every((id) => this.isSettled(id));
   }
 
-  private notifyWaiters(completedThreadId?: string): void {
+  private notifyWaiters(completedThreadId?: string, closedThreadId?: string): void {
     for (const waiter of this.waiters) {
-      if (waiter.matches(completedThreadId)) waiter.finish(true);
+      if (waiter.matches(completedThreadId, closedThreadId)) waiter.finish(true);
     }
   }
 
@@ -996,6 +1147,10 @@ export class ThreadStateManager {
 
   waitForNextCompletion(threadId: string, waitSeconds: number) {
     return this.registerWaiter((completedThreadId) => completedThreadId === threadId, waitSeconds);
+  }
+
+  waitForUnload(threadId: string, waitSeconds: number) {
+    return this.registerWaiter((_, closedId) => closedId === threadId, waitSeconds);
   }
 
   async waitFor(threadIds: string[], mode: "all" | "any", waitSeconds: number): Promise<boolean> {

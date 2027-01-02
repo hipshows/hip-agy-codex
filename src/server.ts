@@ -56,6 +56,7 @@ function toErrorResult(err: unknown) {
   return {
     isError: true as const,
     content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }],
+    structuredContent: { ok: false, error: message },
   };
 }
 
@@ -523,7 +524,7 @@ server.registerTool(
   "app_manage_thread",
   {
     title: "Manage Codex thread",
-    description: "App-only: close (release lock), archive, or delete a Codex thread from panel UI.",
+    description: "App-only: unload an idle thread, archive, or delete a Codex thread from panel UI.",
     inputSchema: {
       action: z.enum(["close", "archive", "delete"]),
       threadId: z.string().optional(),
@@ -552,7 +553,10 @@ server.registerTool(
           activeThreadsOnly: Boolean(args?.activeThreadsOnly),
           pluginOnly: Boolean(args?.pluginOnly),
         })
-        .catch(() => null);
+        .catch((err) => {
+          console.error("会话操作后刷新面板失败", err);
+          return null;
+        });
       const monitor = toPanelMonitorPayload(rawMonitor, includeRecent);
       return {
         content: [{ type: "text" as const, text: "ok" }],
